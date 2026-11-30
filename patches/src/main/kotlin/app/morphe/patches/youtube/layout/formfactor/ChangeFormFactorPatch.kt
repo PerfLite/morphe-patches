@@ -17,7 +17,12 @@ import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.findFreeRegister
 import app.morphe.patcher.util.registersUsed
 import app.morphe.patches.shared.misc.settings.preference.ListPreference
+import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
+import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
+import app.morphe.patches.shared.misc.settings.preference.noTitleUnsortedPreferenceCategory
+import app.morphe.patches.youtube.misc.cardisplay.carDisplayPatch
 import app.morphe.patches.youtube.misc.contexthook.Endpoint
+import app.morphe.patches.youtube.misc.contexthook.addBrowseClientFormFactorHook
 import app.morphe.patches.youtube.misc.contexthook.addClientFormFactorHook
 import app.morphe.patches.youtube.misc.contexthook.clientContextHookPatch
 import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
@@ -31,10 +36,10 @@ import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 private const val EXTENSION_CLASS =
     "Lapp/morphe/extension/youtube/patches/ChangeFormFactorPatch;"
 
-@Suppress("unused")
 val changeFormFactorPatch = patch(
     name = "Change form factor",
-    description = "Adds an option to change the UI appearance to a phone, tablet, or automotive device.",
+    description = "Adds options to change the UI appearance to a phone, tablet, or automotive device, " +
+        "and to use the automotive layout and auto-hide the navigation bar on a car display.",
 ) {
     dependsOn(
         sharedExtensionPatch,
@@ -42,16 +47,27 @@ val changeFormFactorPatch = patch(
         clientContextHookPatch,
         navigationBarHookPatch,
         restoreOldVideoActionBarPatch,
+        carDisplayPatch,
     )
 
     compatibleWith(COMPATIBILITY_YOUTUBE)
 
     execute {
         PreferenceScreen.GENERAL.addPreferences(
-            ListPreference("morphe_change_form_factor")
+            noTitleUnsortedPreferenceCategory(
+                ListPreference("morphe_change_form_factor"),
+                SwitchPreference("morphe_change_form_factor_car_display"),
+                SwitchPreference("morphe_change_form_factor_car_display_hide_navigation_bar"),
+                NonInteractivePreference(
+                    key = "morphe_change_form_factor_car_display_hide_navigation_bar_delay",
+                    tag = "app.morphe.extension.shared.settings.preference.SeekBarPreference",
+                    selectable = true
+                ),
+                SwitchPreference("morphe_change_form_factor_car_display_any"),
+            )
         )
 
-        getInnerTubeClientConfigFingerprint().let {
+        InnerTubeClientConfigFingerprint.let {
             it.method.apply {
                 val index = it.instructionMatches.last().index
                 val register = getInstruction<TwoRegisterInstruction>(index).registerA
@@ -78,7 +94,11 @@ val changeFormFactorPatch = patch(
             )
         }
 
-        getResponsiveContainerPropertiesFingerprint().method.addInstructions(
+        addBrowseClientFormFactorHook(
+            "$EXTENSION_CLASS->replaceBrowseFormFactor(ILjava/lang/String;)I"
+        )
+
+        ResponsiveContainerPropertiesFingerprint.method.addInstructions(
             0,
             """
                 invoke-static/range { p1 .. p1 }, $EXTENSION_CLASS->getResponsiveContainerWidth(I)I

@@ -29,6 +29,7 @@ import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.patch.PatchDefinition
 import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod.Companion.toMutable
 import app.morphe.patcher.util.registersUsed
@@ -61,6 +62,9 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
 private const val EXTENSION_CLASS =
     "Lapp/morphe/extension/shared/spoof/SpoofVideoStreamsPatch;"
 
+private const val EXTENSION_WEBVIEW_CHECK_CLASS =
+    "Lapp/morphe/extension/shared/spoof/WebViewCheck;"
+
 /**
  * Status of the server error a stream response fails with, when it is a SABR error.
  */
@@ -77,6 +81,14 @@ internal fun addMediaSessionOverride(extension: String) {
 
 private val spoofVideoStreamsResourcePatch = patch {
     execute {
+        // Allows checking if the WebView and the Play Store are installed on Android 11+.
+        resourceXml("AndroidManifest.xml").use { manifest ->
+            val queries = manifest.elements("queries").firstOrNull() ?: manifest.root.appendChild("queries")
+            setOf("com.google.android.webview", "com.android.vending").forEach { packageName ->
+                queries.appendChild("package") { setAttribute("android:name", packageName) }
+            }
+        }
+
         // region copy the ejs wrapper.
 
         copyResources(
@@ -86,7 +98,7 @@ private val spoofVideoStreamsResourcePatch = patch {
                 "astring-1.9.0.min.js",
                 "meriyah-6.1.4.min.js",
                 "polyfill.js",
-                "yt.solver.core.js", // yt-dlp-ejs 0.8.0: https://github.com/yt-dlp/ejs/releases/tag/0.8.0
+                "yt.solver.core.js", // yt-dlp-ejs 0.8.1: https://github.com/MorpheApp/ejs/releases/tag/v0.8.1
                 "yt.solver.wrapper.js",
                 "po_token.html",
             )
@@ -98,6 +110,7 @@ private val spoofVideoStreamsResourcePatch = patch {
 
 internal fun spoofVideoStreamsPatch(
     extensionClass: String,
+    mainActivityFingerprint: Fingerprint,
     mainActivityOnCreateFingerprints: List<Fingerprint>,
     fixParsePlaybackResponseFeatureFlag: PatchDefinition.() -> Boolean,
     fixMediaSessionFeatureFlag: PatchDefinition.() -> Boolean,
@@ -119,6 +132,11 @@ internal fun spoofVideoStreamsPatch(
     )
 
     execute {
+        mainActivityFingerprint.method.addInstruction(
+            0,
+            "invoke-static/range { p0 .. p0 }, $EXTENSION_WEBVIEW_CHECK_CLASS->showDialogIfNeeded(Landroid/app/Activity;)V"
+        )
+
         mainActivityOnCreateFingerprints.forEach { fingerprint ->
             fingerprint.method.addInstruction(
                 0,
@@ -143,6 +161,21 @@ internal fun spoofVideoStreamsPatch(
         ReloadPlayerResponseFingerprint.method.addInstruction(
             0,
             "invoke-static { }, $EXTENSION_CLASS->onReloadPlayerResponse()V"
+        )
+
+        // The Onesie response of the app cannot be used with replaced SABR streams,
+        // and its native check reports an error for each video. YouTube Music may not have it.
+        OnesieResponseCompatibilityFingerprint.methodOrNull?.addInstructionsWithLabels(
+            0,
+            """
+                invoke-static { p1 }, $EXTENSION_CLASS->skipOnesieCompatibilityCheck(Ljava/lang/String;)Z
+                move-result v0
+                if-eqz v0, :check
+                const/4 v0, 0x0
+                return v0
+                :check
+                nop
+            """
         )
 
         // endregion
@@ -396,6 +429,16 @@ internal fun spoofVideoStreamsPatch(
             )
         }
 
+        // Only the ranges of saved videos are shortened. A saved video is transferred through a priority
+        // data source, which continues from the last byte it got after the transfer is paused. Playback
+        // takes the pause as an error of the stream.
+        PriorityDataSourceOpenFingerprint.let {
+            it.method.addInstruction(
+                it.instructionMatches.last().index,
+                "invoke-static { }, $EXTENSION_CLASS->onPriorityDataSourceOpen()V"
+            )
+        }
+
         // A response with a shortened range ends before the requested range does. The app takes that
         // as the end of the stream, and a saved video would end there. Instead, the transfer is paused
         // like for a task of a higher priority, and the saved video continues from the last byte it got.
@@ -404,7 +447,7 @@ internal fun spoofVideoStreamsPatch(
         // The server can also answer a range with only a SABR error and no media. The app finds no media
         // and requests the same range again right away, over and over, until the server sends it, which
         // freezes playback for seconds or minutes. Instead, the response fails like a response with a
-        // server error status, and the app requests the range from a fallback host.
+        // server error status, and the range is requested again without UMP.
         CronetDataSourceReadFingerprint.let {
             val remainingBytesField = it.instructionMatches.last().fieldReference
             val pauseExceptionType = PriorityTooLowExceptionFingerprint.method.definingClass

@@ -42,6 +42,12 @@ public final class HideStatusBarPatch {
      */
     private static final boolean HIDE_STATUS_BAR = Settings.HIDE_STATUS_BAR.get();
 
+    /**
+     * If the portrait player is kept below the display cutout instead of filling the screen
+     * behind it, leaving an empty bar at the top.
+     */
+    private static final boolean AVOID_CUTOUT = Settings.HIDE_STATUS_BAR_AVOID_CUTOUT.get();
+
     private static final boolean FIX_STATUS_BAR_LAYOUT = Settings.FIX_STATUS_BAR_LAYOUT.get();
 
     /**
@@ -128,6 +134,9 @@ public final class HideStatusBarPatch {
      * The display cutout inset is then left out, so the video is laid out at the top of the screen
      * instead of below the cutout. It is added back in the miniplayer, in fullscreen and without
      * a video.
+     * <p>
+     * With {@link Settings#HIDE_STATUS_BAR_AVOID_CUTOUT} the inset is kept while watching,
+     * so the video is laid out below the cutout.
      */
     private static volatile boolean isWatchingVideo;
 
@@ -149,6 +158,7 @@ public final class HideStatusBarPatch {
      * Changed during patching since this class is also
      * used by {@link NavigationBarPatch}.
      */
+    @SuppressWarnings("SameReturnValue")
     private static boolean isPatchIncluded() {
         return false;  // Modified during patching.
     }
@@ -180,7 +190,7 @@ public final class HideStatusBarPatch {
      * The flag draws the window behind the status bar and gives the top bars the status bar inset.
      * It is read by many classes, and on some devices they do not get the same value. The window
      * is then laid out below the status bar while the top bars still make room for it, or the
-     * other way around (https://github.com/MorpheApp/morphe-patches/issues/2969).
+     * other way around (<a href="https://github.com/MorpheApp/morphe-patches/issues/2969">issue 2969</a>).
      * The first value read is used everywhere, so the app keeps its own value but uses it consistently.
      * <p>
      * With the status bar hidden, the edge to edge layout leaves an empty bar of the height of
@@ -223,7 +233,7 @@ public final class HideStatusBarPatch {
      * <p>
      * The status bar color that follows the scrolling top bar only exists with the edge to edge
      * top bar. Without it the status bar view is never set up, and the first scroll of the
-     * top bar crashes the app (https://github.com/MorpheApp/morphe-patches/issues/3805).
+     * top bar crashes the app (<a href="https://github.com/MorpheApp/morphe-patches/issues/3805">issue 3805</a>).
      * This flag can be read before the edge to edge top bar flag, which is then turned off later
      * if the status bar is hidden.
      */
@@ -289,7 +299,7 @@ public final class HideStatusBarPatch {
      * Some devices keep the window out of the status bar area, for example Samsung devices with
      * the app not allowed to use the camera cutout area. The edge to edge top bar still makes room
      * for the status bar above the top bars, which is then drawn as a second status bar below
-     * the real one and covers the top bars (https://github.com/MorpheApp/morphe-patches/issues/2969).
+     * the real one and covers the top bars (<a href="https://github.com/MorpheApp/morphe-patches/issues/2969">issue 2969</a>).
      * <p>
      * The flag is read before the window is laid out, so the position is saved and the flag is
      * turned off from the next app start. Only the full screen window in portrait with the status bar
@@ -346,7 +356,7 @@ public final class HideStatusBarPatch {
                 // Without the edge to edge top bar the app itself can lay the window out below
                 // the status bar (it uses the default display cutout mode on Android 14 and lower)
                 // and above the system navigation buttons, so only a window that was drawn edge to edge
-                // tells that the device keeps it there. Otherwise the flags would stay off for good
+                // tells that the device keeps it there. Otherwise, the flags would stay off for good
                 // after one app start without them.
                 final boolean edgeToEdge = Boolean.TRUE.equals(edgeToEdgeTopBarUsed);
 
@@ -449,6 +459,10 @@ public final class HideStatusBarPatch {
      * an empty bar above the top bars.
      * The top inset is replaced by the inset of a display cutout at the top, so the top bars
      * are still laid out below a front camera hole, the same as with the status bar inset.
+     * <p>
+     * While watching a video the top inset is removed, so the player fills the screen behind
+     * the cutout. With {@link Settings#HIDE_STATUS_BAR_AVOID_CUTOUT} it is kept, so the top bars
+     * stay aligned with the player below the cutout.
      */
     public static void setSystemWindowInsetTop(Rect systemWindowInsets, @Nullable View view) {
         if (view == null || !HIDE_STATUS_BAR) {
@@ -462,10 +476,37 @@ public final class HideStatusBarPatch {
                 return;
             }
 
-            systemWindowInsets.top = isWatchingVideo ? 0 : getDisplayCutoutInsetTop(insets);
+            systemWindowInsets.top = isWatchingVideo && !AVOID_CUTOUT
+                    ? 0 : getDisplayCutoutInsetTop(insets);
         } catch (Exception ex) {
             Logger.printException(() -> "setSystemWindowInsetTop failure", ex);
         }
+    }
+
+    /**
+     * Injection point.
+     * <p>
+     * The player is laid out below the top stable inset. Without the edge to edge top bar, the watch page
+     * is already laid out below the status bar with a top margin, but 21.29 and older targets still give
+     * the player the stable insets of the whole window, which keep the height of the status bar also when
+     * it is hidden. The player is then laid out below the status bar twice, or below an empty bar with
+     * the status bar hidden. Newer targets read the insets of the watch layout, which gets none because
+     * the main view consumes them, but they start with the insets of the whole window if it already has them.
+     * <p>
+     * With {@link Settings#HIDE_STATUS_BAR_AVOID_CUTOUT} the top inset is kept while watching a video,
+     * so the player stays below the display cutout. It is still removed when the window is already laid
+     * out below the status bar, to not add the room for the cutout twice.
+     */
+    public static Rect getPlayerStableInsets(Rect insets) {
+        if (FIX_STATUS_BAR_LAYOUT && insets.top != 0 && Boolean.FALSE.equals(edgeToEdgeTopBarUsed)) {
+            if (AVOID_CUTOUT && isWatchingVideo && !Settings.WINDOW_BELOW_STATUS_BAR.get()) {
+                return insets;
+            }
+            Rect playerInsets = new Rect(insets);
+            playerInsets.top = 0;
+            return playerInsets;
+        }
+        return insets;
     }
 
     private static int getDisplayCutoutInsetTop(WindowInsets insets) {
