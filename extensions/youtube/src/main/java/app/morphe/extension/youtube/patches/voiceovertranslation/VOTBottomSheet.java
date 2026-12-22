@@ -17,16 +17,22 @@ import static app.morphe.extension.youtube.patches.voiceovertranslation.Transcri
 import static app.morphe.extension.youtube.patches.voiceovertranslation.TranscriptTranslator.TRANSLATION_SERVICE_OPENROUTER;
 import static app.morphe.extension.youtube.patches.voiceovertranslation.VoiceOverTranslationPatch.TTS_ENGINE_SYSTEM;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.RippleDrawable;
 import android.util.Pair;
 import android.view.Gravity;
+import android.view.View;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.ArrayList;
@@ -100,10 +106,64 @@ public final class VOTBottomSheet {
                 .setText(str("morphe_vot_service_" + Settings.VOT_TRANSLATION_SERVICE.get()));
         translationRow.setOnClickListener(v -> showTranslationServicePicker(context, mainRef[0]));
 
+        final int fg = ThemeUtils.getAppForegroundColor();
+
+        // Lively voice toggle — only meaningful for Yandex, visibility is managed below
+        LinearLayout livelyVoiceRow = makeSwitchRow(context, fg,
+                str("morphe_vot_yandex_lively_voice_title"),
+                Settings.VOT_YANDEX_LIVELY_VOICE.get(),
+                checked -> {
+                    Settings.VOT_YANDEX_LIVELY_VOICE.save(checked);
+                    // Clear session so next translation uses the new flag
+                    YandexTranslationService.resetSession();
+                    VoiceOverTranslationPatch.reloadTranscript();
+                });
+
+        // Proxy worker toggle & host — only meaningful for Yandex
+        LinearLayout proxyHostRow = makeValueRow(context, str("morphe_vot_proxy_host_title"));
+        Runnable refreshProxyHost = () -> ((TextView) proxyHostRow.getTag())
+                .setText(Settings.VOT_PROXY_HOST.get());
+        refreshProxyHost.run();
+
+        proxyHostRow.setOnClickListener(v -> {
+            AlertDialog.Builder builder = new AlertDialog.Builder(context);
+            builder.setTitle(str("morphe_vot_proxy_host_title"));
+            final EditText input = new EditText(context);
+            input.setText(Settings.VOT_PROXY_HOST.get());
+            input.setSingleLine(true);
+            input.setTextColor(fg);
+            FrameLayout container = new FrameLayout(context);
+            container.setPadding(Dim.dp24, Dim.dp8, Dim.dp24, Dim.dp8);
+            container.addView(input);
+            builder.setView(container);
+            builder.setPositiveButton(android.R.string.ok, (d, which) -> {
+                String newHost = input.getText().toString().trim();
+                if (newHost.isEmpty()) newHost = "vot-worker.eu.cc";
+                Settings.VOT_PROXY_HOST.save(newHost);
+                refreshProxyHost.run();
+                YandexTranslationService.resetSession();
+                VoiceOverTranslationPatch.reloadTranscript();
+            });
+            builder.setNegativeButton(android.R.string.cancel, null);
+            builder.show();
+        });
+
+        LinearLayout proxyRow = makeSwitchRow(context, fg,
+                str("morphe_vot_proxy_title"),
+                Settings.VOT_PROXY_ENABLED.get(),
+                checked -> {
+                    Settings.VOT_PROXY_ENABLED.save(checked);
+                    proxyHostRow.setVisibility(checked ? View.VISIBLE : View.GONE);
+                    YandexTranslationService.resetSession();
+                    VoiceOverTranslationPatch.reloadTranscript();
+                });
         LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
         content.addView(languageRow);
         content.addView(translationRow);
+        content.addView(livelyVoiceRow);
+        content.addView(proxyRow);
+        content.addView(proxyHostRow);
         content.addView(engineRow);
         content.addView(SheetBottomDialog.createDivider(context));
         content.addView(SheetBottomDialog.createSliderRow(context,
@@ -124,6 +184,13 @@ public final class VOTBottomSheet {
                 str("morphe_vot_max_speech_rate_title"),
                 Settings.VOT_MAX_SPEECH_RATE,
                 Settings.VOT_MAX_SPEECH_RATE::save));
+
+        // Show Yandex-specific rows only when Yandex is the selected provider
+        boolean isYandex = "yandex".equals(Settings.VOT_TRANSLATION_SERVICE.get());
+        livelyVoiceRow.setVisibility(isYandex ? View.VISIBLE : View.GONE);
+        proxyRow.setVisibility(isYandex ? View.VISIBLE : View.GONE);
+        proxyHostRow.setVisibility(isYandex && Settings.VOT_PROXY_ENABLED.get() ? View.VISIBLE : View.GONE);
+        engineRow.setVisibility(isYandex ? View.GONE : View.VISIBLE);
 
         LinearLayout root = SheetBottomDialog.createMainLayout(context, str("morphe_vot_screen_title"));
         SheetBottomDialog.addScrollableContent(root, content);
@@ -196,10 +263,11 @@ public final class VOTBottomSheet {
     private static void showTranslationServicePicker(Context context, SheetBottomDialog.SlideDialog mainDialog) {
         String[] entries = {
                 str("morphe_vot_service_google"),
+                str("morphe_vot_service_yandex"),
                 str("morphe_vot_service_mymemory"),
                 str("morphe_vot_service_openrouter")
         };
-        String[] values = { TRANSLATION_SERVICE_GOOGLE, TRANSLATION_SERVICE_MY_MEMORY, TRANSLATION_SERVICE_OPENROUTER };
+        String[] values = { TRANSLATION_SERVICE_GOOGLE, "yandex", TRANSLATION_SERVICE_MY_MEMORY, TRANSLATION_SERVICE_OPENROUTER };
 
         LinearLayout pickerRoot = SheetBottomDialog.createMainLayout(
                 context, str("morphe_vot_translation_service_title"));
@@ -401,5 +469,44 @@ public final class VOTBottomSheet {
             if (langValues[i].equals(code)) return langEntries[i];
         }
         return langEntries[0];
+    }
+    @SuppressWarnings("deprecation") // Switch is fine on API 21+
+    private static LinearLayout makeSwitchRow(Context context, int fgColor, String label,
+                                               boolean initialValue, BooleanConsumer onChanged) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(Dim.dp48);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView labelView = new TextView(context);
+        labelView.setText(label);
+        labelView.setTextColor(fgColor);
+        labelView.setTextSize(16);
+        labelView.setTypeface(Typeface.DEFAULT_BOLD);
+        labelView.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(labelView);
+
+        Switch sw = new Switch(context);
+        sw.setChecked(initialValue);
+        sw.setThumbTintList(ColorStateList.valueOf(fgColor));
+        sw.setTrackTintList(ColorStateList.valueOf(secondaryColor(fgColor)));
+        sw.setOnCheckedChangeListener((btn, checked) -> onChanged.accept(checked));
+        row.addView(sw);
+
+        // Tapping the row also toggles the switch
+        row.setOnClickListener(v -> sw.toggle());
+        return row;
+    }
+
+    @FunctionalInterface
+    private interface BooleanConsumer {
+        void accept(boolean value);
+    }
+
+    private static int secondaryColor(int fg) {
+        return Color.argb(153, Color.red(fg), Color.green(fg), Color.blue(fg));
     }
 }

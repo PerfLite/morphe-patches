@@ -2949,6 +2949,10 @@ Tap here to open OpenRouter.ai"</string>
     <string name="morphe_vot_openrouter_open_website">Open OpenRouter.ai</string>
     <string name="morphe_vot_original_audio_volume_title">Original audio volume</string>
     <string name="morphe_vot_service_google" translatable="false">Google Translate</string>
+    <string name="morphe_vot_service_yandex" translatable="false">Yandex</string>
+    <string name="morphe_vot_yandex_lively_voice_title">Lively voice (Yandex)</string>
+    <string name="morphe_vot_proxy_title">Proxy server (VOT Worker)</string>
+    <string name="morphe_vot_proxy_host_title">Worker proxy address</string>
     <string name="morphe_vot_service_mymemory" translatable="false">MyMemory</string>
     <string name="morphe_vot_service_openrouter" translatable="false">OpenRouter</string>
     <string name="morphe_vot_translation_service_title">Translation provider</string>

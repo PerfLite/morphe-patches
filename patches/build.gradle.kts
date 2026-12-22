@@ -40,9 +40,6 @@ patches {
 // Separate configuration so gson is available at runtime for the
 // generatePatchesList task but never bundled into the APK.
 val patchListGeneratorClasspath = configurations.create("patchListGeneratorClasspath")
-val jamApk = providers.gradleProperty("jamApk")
-val jamOutput = providers.gradleProperty("jamOutput")
-val crossfadeApks = providers.gradleProperty("crossfadeApks")
 
 // Resolve local composite build projects (smali, patcher) to jars for compilation,
 // same as the runtime classpath. Otherwise, both the classes directory and the jar
@@ -119,7 +116,6 @@ tasks {
     test {
         useJUnitPlatform()
         dependsOn(":extensions:youtube:generateReleaseProto", ":extensions:youtube:compileReleaseJavaWithJavac")
-        jamApk.orNull?.let { systemProperty("jamApk", it) }
         providers.gradleProperty("captionsApk").orNull?.let {
             val apk = rootProject.file(it)
             systemProperty("captionsApk", apk.absolutePath)
@@ -127,11 +123,6 @@ tasks {
             maxParallelForks = 1
             forkEvery = 1
             inputs.file(apk).withPathSensitivity(PathSensitivity.NONE)
-        }
-        crossfadeApks.orNull?.let {
-            systemProperty("crossfadeApks", it)
-            // Patching a full YouTube Music APK does not fit in the default test heap.
-            maxHeapSize = "4g"
         }
         // The Android-boundary tests load release bytecode in isolated class loaders.
         // Declare those actual classes as inputs so runtime changes invalidate cached results.
@@ -169,37 +160,6 @@ tasks {
 
         classpath = sourceSets["main"].runtimeClasspath + patchListGeneratorClasspath
         mainClass.set("app.morphe.util.PatchListGeneratorKt")
-    }
-
-    register<JavaExec>("validateJam") {
-        description = "Patches a supplied YouTube Music APK for Jam validation and optional device testing"
-        group = "verification"
-
-        dependsOn("testClasses")
-        classpath = sourceSets["test"].runtimeClasspath
-        mainClass.set("app.morphe.patches.music.interaction.jam.JamDeviceBuildKt")
-
-        doFirst {
-            val apk = jamApk.orNull
-                ?: throw GradleException("validateJam requires -PjamApk=/absolute/path/to/ytm.apk")
-            setArgs(listOfNotNull(apk, jamOutput.orNull))
-        }
-    }
-
-    register<JavaExec>("validateAndroidAutoThirdPartyApps") {
-        description = "Patches a supplied YouTube Music APK for Android Auto third-party apps validation"
-        group = "verification"
-
-        dependsOn("testClasses")
-        classpath = sourceSets["test"].runtimeClasspath
-        mainClass.set("app.morphe.patches.music.misc.androidauto.AndroidAutoThirdPartyAppsDeviceBuildKt")
-
-        doFirst {
-            val apk = providers.gradleProperty("androidAutoThirdPartyAppsApk").orNull
-                ?: throw GradleException("validateAndroidAutoThirdPartyApps requires -PandroidAutoThirdPartyAppsApk=/absolute/path/to/ytm.apk")
-            val output = providers.gradleProperty("androidAutoThirdPartyAppsOutput").orNull
-            setArgs(listOfNotNull(apk, output))
-        }
     }
 
     register<JavaExec>("validatePlaylistQueue") {

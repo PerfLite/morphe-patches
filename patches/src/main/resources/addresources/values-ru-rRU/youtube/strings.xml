@@ -2749,6 +2749,9 @@ AVC (H.264)
   <string name="morphe_vot_openrouter_open_website">Открыть OpenRouter.ai</string>
   <string name="morphe_vot_original_audio_volume_title">Громкость оригинального аудио</string>
   <string name="morphe_vot_translation_service_title">Поставщик перевода</string>
+  <string name="morphe_vot_yandex_lively_voice_title">Живой голос (Яндекс)</string>
+  <string name="morphe_vot_proxy_title">Прокси-сервер (VOT Worker)</string>
+  <string name="morphe_vot_proxy_host_title">Адрес worker прокси</string>
   <string name="morphe_vot_translation_volume_title">Громкость перевода</string>
   <string name="morphe_vot_tts_sample">Начинаем трансформацию!</string>
   <string name="morphe_vot_tts_system">Системный</string>

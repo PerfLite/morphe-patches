@@ -14,6 +14,7 @@ import static app.morphe.extension.youtube.patches.voiceovertranslation.Transcri
 import android.app.Activity;
 import android.media.AudioAttributes;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import app.morphe.extension.shared.Logger;
@@ -34,8 +36,10 @@ import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.youtube.patches.PlayerVolumePatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
+import app.morphe.extension.youtube.patches.voiceovertranslation.yandex.Vtrans.VideoTranslationResponse;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.shared.PlayerType;
+import app.morphe.extension.youtube.shared.ShortsPlayerState;
 import app.morphe.extension.youtube.shared.VideoState;
 
 /**
@@ -90,7 +94,23 @@ public class VoiceOverTranslationPatch {
     // Floor on the calculated speech rate; never slow speech below natural speed.
     private static final float MIN_SPEECH_RATE = 1.0f;
 
+    // Video position gap above which the watchdog pauses translation audio. Kept above the
+    // slowest normal tick gap, otherwise a late tick would pause speech mid-segment.
+    private static final long POSITION_STALL_THRESHOLD_MS = 1_500;
+
+    // Uptime of the last position advance, and the position it reported.
+    private static long lastPositionTickMs;
+    private static long lastWatchdogPositionMs = -1;
+    // True while a stall check is pending on the main looper, and while the watchdog paused audio.
+    private static boolean positionWatchdogArmed;
+    private static boolean positionWatchdogPaused;
+
     public static final String TTS_ENGINE_SYSTEM = "system";
+    private static final String YANDEX_SERVICE = "yandex";
+    // Yandex gives an estimate for how long voice-over generation takes; after that poll at a
+    // fixed interval, bounded to roughly 7 minutes of requests.
+    private static final int YANDEX_MAX_POLL_ATTEMPTS = 8;
+    private static final long YANDEX_POLL_INTERVAL_MS = 25_000;
     private static final String VOT_ID_PREFIX = "vot_";
     private static final String VOT_TEST_ID_PREFIX = "vot_test_";
 
@@ -146,7 +166,8 @@ public class VoiceOverTranslationPatch {
                     && playerType != PlayerType.WATCH_WHILE_SLIDING_MINIMIZED_MAXIMIZED) {
                 Logger.printDebug(() -> "Stopping TTS for player type: " + playerType);
                 stopTts();
-                if (playerType == PlayerType.NONE) {
+                YandexAudioEngine.INSTANCE.stop();
+                if (playerType.isNoneOrHidden() || playerType == PlayerType.NONE || playerType == PlayerType.HIDDEN) {
                     currentVideoId = "";
                     segments = new ArrayList<>();
                     TTSPrefetcher.clear();
@@ -154,7 +175,36 @@ public class VoiceOverTranslationPatch {
             }
         });
 
+        ShortsPlayerState.getOnChange().addObserver(isOpen -> {
+            if (isOpen) {
+                Logger.printDebug(() -> "Shorts opened, stopping translation audio");
+                stopTts();
+                YandexAudioEngine.INSTANCE.stop();
+                currentVideoId = "";
+                segments = new ArrayList<>();
+                TTSPrefetcher.clear();
+            }
+        });
+
         VideoState.getOnChange().addObserver(state -> {
+            if (YANDEX_SERVICE.equals(Settings.VOT_TRANSLATION_SERVICE.get())
+                    && YandexAudioEngine.INSTANCE.hasAudioSession()) {
+                if (state == VideoState.PAUSED) {
+                    YandexAudioEngine.INSTANCE.pause();
+                } else if (state == VideoState.PLAYING) {
+                    PlayerType currentType = PlayerType.getCurrent();
+                    if (Settings.VOT_ENABLED.get() && sessionEnabled && !ShortsPlayerState.isOpen()
+                            && (currentType.isMaximizedOrFullscreen() || currentType == PlayerType.WATCH_WHILE_MINIMIZED || currentType == PlayerType.WATCH_WHILE_PICTURE_IN_PICTURE)) {
+                        YandexAudioEngine.INSTANCE.play(VideoInformation.getVideoTime());
+                    } else {
+                        YandexAudioEngine.INSTANCE.pause();
+                    }
+                } else if (state == VideoState.ENDED) {
+                    YandexAudioEngine.INSTANCE.stop();
+                }
+                return;
+            }
+
             if (state == VideoState.PAUSED) {
                 // System TTS has no pause API, so fall back to stop+restart for it.
                 // Edge TTS pauses in place to avoid restarting the segment and re-arming
@@ -164,8 +214,8 @@ public class VoiceOverTranslationPatch {
                 if (!isTestSpeaking && ttsEngine.isSpeaking() && !ttsEngine.hasPlayer()) {
                     stopTts();
                 } else {
-                    Logger.printDebug(() -> "Pausing Edge TTS for video state: " + state);
-                    ttsEngine.pause();
+                    Logger.printDebug(() -> "Pausing translation audio for video state: " + state);
+                    pauseTranslationAudio();
                 }
             } else if (state == VideoState.PLAYING) {
                 ttsEngine.resume();
@@ -176,6 +226,82 @@ public class VoiceOverTranslationPatch {
                 TTSPrefetcher.clear();
             }
         });
+    }
+
+    /**
+     * Records that the video position advanced. A pause requested outside the player UI, such as
+     * the media notification while the app is in the background, never reaches {@link VideoState},
+     * so translation audio also watches for the position stopping and pauses itself.
+     */
+    private static void recordPositionTick(long timeMs) {
+        Utils.verifyOnMainThread();
+        if (timeMs == lastWatchdogPositionMs) return;
+
+        lastWatchdogPositionMs = timeMs;
+        lastPositionTickMs = SystemClock.elapsedRealtime();
+
+        if (positionWatchdogPaused) {
+            positionWatchdogPaused = false;
+            Logger.printDebug(() -> "Resuming translation audio after a position stall");
+            resumeTranslationAudio();
+        }
+        if (!positionWatchdogArmed) {
+            armPositionWatchdog();
+        }
+    }
+
+    private static void armPositionWatchdog() {
+        positionWatchdogArmed = true;
+        Utils.runOnMainThreadDelayed(
+                VoiceOverTranslationPatch::checkPositionStall, POSITION_STALL_THRESHOLD_MS);
+    }
+
+    private static void checkPositionStall() {
+        Utils.verifyOnMainThread();
+        positionWatchdogArmed = false;
+        if (!Settings.VOT_ENABLED.get() || !sessionEnabled) return;
+
+        final long stalledMs = SystemClock.elapsedRealtime() - lastPositionTickMs;
+        if (stalledMs < POSITION_STALL_THRESHOLD_MS) {
+            armPositionWatchdog(); // Position is advancing again; check again when this gap ages out.
+            return;
+        }
+
+        // The player UI path already handles states it can observe, and with nothing speaking
+        // there is nothing to pause.
+        if (VideoState.getCurrent() != VideoState.PLAYING || !isTranslationAudioActive()) return;
+
+        Logger.printDebug(() -> "Video position stalled for " + stalledMs + "ms, pausing translation audio");
+        positionWatchdogPaused = true;
+        pauseTranslationAudio();
+    }
+
+    private static boolean isTranslationAudioActive() {
+        return ttsEngine.isSpeaking() || YandexAudioEngine.INSTANCE.isPlaying()
+                || (tts != null && tts.isSpeaking());
+    }
+
+    /**
+     * Pauses whatever is currently speaking. System TTS has no pause API, so fall back to
+     * stop+restart for it; Edge TTS pauses in place to avoid restarting the segment and re-arming
+     * audio focus, which would clip the first frames after resume.
+     */
+    private static void pauseTranslationAudio() {
+        if (YANDEX_SERVICE.equals(Settings.VOT_TRANSLATION_SERVICE.get())
+                && YandexAudioEngine.INSTANCE.hasAudioSession()) {
+            YandexAudioEngine.INSTANCE.pause();
+            return;
+        }
+        if (tts != null && tts.isSpeaking()) {
+            stopTts();
+        } else {
+            ttsEngine.pause();
+        }
+    }
+
+    /** Resumes what {@link #pauseTranslationAudio()} paused. The Yandex stream resumes on its own tick. */
+    private static void resumeTranslationAudio() {
+        ttsEngine.resume();
     }
 
     /**
@@ -193,12 +319,16 @@ public class VoiceOverTranslationPatch {
         Logger.printDebug(() -> "preloadTranslations newVideoLoaded");
         TranscriptTranslator.requestAbort();
         stopTts();
+        YandexAudioEngine.INSTANCE.stop();
         currentVideoId = videoId;
         segments = new ArrayList<>();
         httpErrorDialogShownThisVideo = false;
 
         if (!Settings.VOT_ENABLED.get() || !sessionEnabled) return;
-        if (PlayerType.getCurrent() == PlayerType.INLINE_MINIMAL) return;
+        if (ShortsPlayerState.isOpen() || PlayerType.getCurrent().isNoneOrHidden() || PlayerType.getCurrent() == PlayerType.INLINE_MINIMAL) {
+            Logger.printDebug(() -> "Skipping translation in newVideoLoaded for Shorts/hidden player: " + videoId);
+            return;
+        }
         if (!Settings.VOT_USE_NATIVE_TTS.get()) {
             final boolean missingVoices = VoiceCatalog.resolve(resolveTargetLang(), null) == null;
             EdgeTtsVoiceRepository.load(Utils.getContext(), () -> {
@@ -231,15 +361,22 @@ public class VoiceOverTranslationPatch {
     public static void videoTimeChanged(long timeMs) {
         if (!Settings.VOT_ENABLED.get() || !sessionEnabled) {
             PlayerVolumePatch.clearDuckMultiplier();
+            YandexAudioEngine.INSTANCE.pause();
             return; // Feature or session disabled.
         }
         Utils.verifyOnMainThread();
 
+        // Recorded before the player type / video state gates below, which return early and
+        // would otherwise starve the watchdog of ticks.
+        recordPositionTick(timeMs);
+
+        propagatePlaybackSpeedIfChanged();
         PlayerType currentPlayerType = PlayerType.getCurrent();
         if (!currentPlayerType.isMaximizedOrFullscreen()
                 && currentPlayerType != PlayerType.WATCH_WHILE_MINIMIZED
                 && currentPlayerType != PlayerType.WATCH_WHILE_PICTURE_IN_PICTURE) {
             Logger.printDebug(() -> "Ignoring TTS for player type: " + currentPlayerType);
+            YandexAudioEngine.INSTANCE.pause();
             return;
         }
         VideoState state = VideoState.getCurrent();
@@ -249,10 +386,18 @@ public class VoiceOverTranslationPatch {
         // Video state can be null until the overlay is activated the first time.
         if (state != null && state != VideoState.PLAYING) {
             Logger.printDebug(() -> "Ignoring TTS for video state: " + state);
+            YandexAudioEngine.INSTANCE.pause();
             return; // paused, ended, or loading
         }
 
-        propagatePlaybackSpeedIfChanged();
+        // Only while the Yandex stream actually owns the player. Otherwise fall through to the
+        // subtitle TTS path, which is what plays while Yandex generates the voice-over.
+        if (YANDEX_SERVICE.equals(Settings.VOT_TRANSLATION_SERVICE.get())
+                && YandexAudioEngine.INSTANCE.hasAudioSession()) {
+            YandexAudioEngine.INSTANCE.play(timeMs);
+            return;
+        }
+
         TTSPrefetcher.updateTime(currentVideoId, segments, timeMs);
 
         final long prevVideoTimeMs = lastVideoTimeMs;
@@ -337,9 +482,20 @@ public class VoiceOverTranslationPatch {
         }
     }
 
+    /** @return true when VoT is enabled, the session is on, and a transcript is loaded. */
+    public static boolean isTranslationActive() {
+        Utils.verifyOnMainThread();
+        return Settings.VOT_ENABLED.get() && sessionEnabled
+                && (!segments.isEmpty() || YandexAudioEngine.INSTANCE.hasAudioSession());
+    }
+
     /** @return Per-session enabled flag (toggleable via the player button) - not the global setting. */
     public static boolean isSessionEnabled() {
         return sessionEnabled;
+    }
+
+    public static boolean isLoading() {
+        return isLoading;
     }
 
     /** Flips the session enabled flag and either stops TTS or kicks off transcript loading. */
@@ -351,7 +507,9 @@ public class VoiceOverTranslationPatch {
         }
         sessionEnabled = true;
         Settings.VOT_SESSION_ENABLED.save(true);
-        if (!currentVideoId.isEmpty() && segments.isEmpty() && !isLoading) {
+        if (!currentVideoId.isEmpty() && !isLoading) {
+            YandexTranslationService.resetSession();
+            segments = new ArrayList<>();
             loadTranscript(currentVideoId);
         }
         notifyStateChanged();
@@ -368,6 +526,7 @@ public class VoiceOverTranslationPatch {
         sessionEnabled = false;
         Settings.VOT_SESSION_ENABLED.save(false);
         stopTts();
+        YandexAudioEngine.INSTANCE.stop();
         lastSpokenIndex = -1;
         notifyStateChanged();
     }
@@ -376,6 +535,7 @@ public class VoiceOverTranslationPatch {
     public static void interruptSpeech() {
         Utils.verifyOnMainThread();
         stopTts();
+        YandexAudioEngine.INSTANCE.stop();
     }
 
     /**
@@ -395,13 +555,15 @@ public class VoiceOverTranslationPatch {
     /** Applies the current voice volume setting to the active playback. */
     public static void updatePlaybackVolume() {
         Utils.verifyOnMainThread();
-        ttsEngine.setVolume(Settings.VOT_TRANSLATION_VOLUME.get() / 100.0f);
+        float vol = Settings.VOT_TRANSLATION_VOLUME.get() / 100.0f;
+        ttsEngine.setVolume(vol);
+        YandexAudioEngine.INSTANCE.setVolume(vol);
     }
 
     /** Re-applies the ducking multiplier so a Settings change takes effect immediately. */
     public static void updateOriginalAudioMultiplier() {
         Utils.verifyOnMainThread();
-        if (ttsEngine.isSpeaking() || isTestSpeaking) {
+        if (ttsEngine.isSpeaking() || isTestSpeaking || YandexAudioEngine.INSTANCE.isPlaying()) {
             PlayerVolumePatch.setDuckMultiplier(Settings.VOT_ORIGINAL_AUDIO_VOLUME.get() / 100.0f);
         }
     }
@@ -411,8 +573,10 @@ public class VoiceOverTranslationPatch {
         Utils.verifyOnMainThread();
         if (currentVideoId.isEmpty()) return;
         stopTts();
+        YandexAudioEngine.INSTANCE.stop();
         segments = new ArrayList<>();
         lastSpokenIndex = -1;
+        YandexTranslationService.resetSession();
         // Without this, in-flight onUpdate callbacks for the old language would restore
         // stale segments after we cleared them.
         TranscriptTranslator.requestAbort();
@@ -443,19 +607,34 @@ public class VoiceOverTranslationPatch {
         Utils.verifyOnMainThread();
         if (isLoading) return;
         isLoading = true;
+        notifyStateChanged();
         final String loadLang = resolveTargetLang();
         final String loadService = Settings.VOT_TRANSLATION_SERVICE.get();
 
         Utils.runOnBackgroundThread(() -> {
             try {
+                if (YANDEX_SERVICE.equals(loadService)) {
+                    if (loadYandexAudio(videoId, loadLang)) {
+                        return;
+                    }
+                }
+
                 // Later translation batches arrive asynchronously; swap the list in only
                 // while the same video is still playing. Timings and size are identical
                 // across updates, so lastSpokenIndex stays valid.
+                // Once the Yandex stream takes over it owns the player, so subtitle work stops.
+                final BooleanSupplier fetchCancelled = () ->
+                        !videoId.equals(currentVideoId) || !sessionEnabled
+                                || ShortsPlayerState.isOpen() || PlayerType.getCurrent().isNoneOrHidden()
+                                || VideoState.getCurrent() == VideoState.ENDED
+                                || YandexAudioEngine.INSTANCE.hasAudioSession();
+
                 List<TranscriptSegment> fetched = TranscriptFetcher.fetch(
                         videoId,
                         updated -> {
                             Utils.verifyOnMainThread();
-                            if (videoId.equals(currentVideoId) && loadLang.equals(resolveTargetLang())) {
+                            if (videoId.equals(currentVideoId) && loadLang.equals(resolveTargetLang())
+                                    && !YandexAudioEngine.INSTANCE.hasAudioSession()) {
                                 // If the segment we last started speaking had its text replaced
                                 // by a freshly-arrived translation, stop and let videoTimeChanged
                                 // re-speak it with the translated text on the next tick.
@@ -468,23 +647,67 @@ public class VoiceOverTranslationPatch {
                                 segments = updated;
                             }
                         },
-                        () -> {
-                            Utils.verifyOnMainThread();
-                            return !videoId.equals(currentVideoId)
-                                    || VideoState.getCurrent() == VideoState.ENDED;
-                        });
+                        fetchCancelled);
 
+                // Caption tracks are flaky (bot checks, missing ASR, expired poToken).
+                // A single empty result must not kill the whole video - wait a bit and
+                // try once more before giving up.
+                if (fetched.isEmpty() && !fetchCancelled.getAsBoolean()) {
+                    Logger.printDebug(() -> "No transcript segments for " + videoId + ", retrying once");
+                    try {
+                        Thread.sleep(5_000);
+                    } catch (InterruptedException ignored) {}
+                    if (!fetchCancelled.getAsBoolean()) {
+                        try {
+                            fetched = TranscriptFetcher.fetch(
+                                    videoId,
+                                    updated -> {
+                                        Utils.verifyOnMainThread();
+                                        if (videoId.equals(currentVideoId) && loadLang.equals(resolveTargetLang())
+                                                && !YandexAudioEngine.INSTANCE.hasAudioSession()) {
+                                            if (lastSpokenIndex >= 0
+                                                    && lastSpokenIndex < segments.size()
+                                                    && lastSpokenIndex < updated.size() && !segments.get(lastSpokenIndex).text
+                                                    .equals(updated.get(lastSpokenIndex).text)) {
+                                                stopTts();
+                                            }
+                                            segments = updated;
+                                        }
+                                    },
+                                    fetchCancelled);
+                        } catch (Exception ex) {
+                            logError(() -> "Transcript fetch retry failed", ex);
+                        }
+                    }
+                }
+
+                // If the video is already in the target language (e.g. Russian video and
+                // target is Russian), do NOT speak TTS! Only trust lastSourceLang when
+                // segments were actually fetched; otherwise a stale language left by the
+                // previous video would silently skip translation for this one too.
+                if (!fetched.isEmpty()
+                        && !TranscriptFetcher.isSpokenLanguageDifferent(loadLang, TranscriptFetcher.lastSourceLang)) {
+                    Logger.printDebug(() -> "Video is already in target language (" + TranscriptFetcher.lastSourceLang + "), skipping TTS");
+                    Utils.runOnMainThread(() -> {
+                        segments = new ArrayList<>();
+                        notifyStateChanged();
+                    });
+                    return;
+                }
+
+                final List<TranscriptSegment> finalFetched = fetched;
                 Utils.runOnMainThread(() -> {
-                    if (videoId.equals(currentVideoId) && loadLang.equals(resolveTargetLang())) {
+                    if (videoId.equals(currentVideoId) && loadLang.equals(resolveTargetLang())
+                            && !YandexAudioEngine.INSTANCE.hasAudioSession()) {
                         // With sequential batch execution, cancelCheck.get() ensures every
                         // onUpdate fires before translate() returns, so segments is already
                         // fully translated by the time we arrive here. Only fall back to the
                         // batch-0 snapshot (fetched) if onUpdate never ran (single batch or
                         // no translation needed).
-                        if (segments.isEmpty()) segments = fetched;
+                        if (segments.isEmpty()) segments = finalFetched;
                         TTSPrefetcher.updateVideo(videoId, segments);
-                        Logger.printDebug(() -> "Loaded: " + fetched.size() + " segments for :" + videoId);
-                        if (fetched.isEmpty() && sessionEnabled) {
+                        Logger.printDebug(() -> "Loaded: " + finalFetched.size() + " segments for :" + videoId);
+                        if (finalFetched.isEmpty() && sessionEnabled) {
                             Utils.showSnackbarLong(str("morphe_vot_no_captions"));
                         }
                         notifyStateChanged();
@@ -495,6 +718,7 @@ public class VoiceOverTranslationPatch {
             } finally {
                 Utils.runOnMainThread(() -> {
                     isLoading = false;
+                    notifyStateChanged();
                     // Restart if the video, language, or translation provider changed while this fetch was in flight.
                     if (!currentVideoId.isEmpty() && Settings.VOT_ENABLED.get()
                             && (!currentVideoId.equals(videoId)
@@ -505,6 +729,190 @@ public class VoiceOverTranslationPatch {
                 });
             }
         });
+    }
+
+    /**
+     * Requests the ready-made Yandex voice-over for the current video and hands the resulting
+     * stream URL to {@link YandexAudioEngine}. Runs on the background thread started by
+     * {@link #loadTranscript(String)}.
+     *
+     * <p>Matches the {@code @vot.js/core} YandexProvider semantics:
+     * FINISHED/PART_CONTENT with a URL means success, WAITING/LONG_WAITING means keep
+     * polling, AUDIO_REQUESTED means the backend expects the player-side audio and the
+     * fail-audio-js fallback must be sent, FAILED means give up.
+     *
+     * <p>While the backend is still generating the stream, polling moves to its own thread and
+     * the subtitle TTS fallback plays in the meantime, so generation time is not dead air.
+     *
+     * @return true when the Yandex engine took over playback and the TTS fallback must not run.
+     */
+    private static boolean loadYandexAudio(String videoId, String loadLang) {
+        if (YandexTranslationService.isRateLimited()) {
+            Logger.printDebug(() -> "Yandex is currently rate limited, falling back to subtitles TTS");
+            return false;
+        }
+
+        final String videoUrl = "https://youtu.be/" + videoId;
+        final double duration = VideoInformation.getVideoLength() / 1000.0;
+        final String originalLang = "auto";
+        boolean livelyDisabled = false;
+
+        VideoTranslationResponse response = YandexTranslationService.translate(
+                videoUrl, originalLang, loadLang, duration, Settings.VOT_YANDEX_LIVELY_VOICE.get());
+
+        // Check if Yandex indicates the video is already in the target language
+        if (response != null && !response.getAllowToTranslateVideo() && response.getResponseMessage() != null
+                && (response.getResponseMessage().toLowerCase().contains("совпадает")
+                    || response.getResponseMessage().toLowerCase().contains("на том же языке"))) {
+            Logger.printDebug(() -> "Video is already in target language according to Yandex, skipping translation");
+            Utils.runOnMainThread(() -> {
+                segments = new ArrayList<>();
+                notifyStateChanged();
+            });
+            return true;
+        }
+
+        // Lively voice unavailable for this video pair: retry once without it
+        if (Settings.VOT_YANDEX_LIVELY_VOICE.get() && response != null && !isWaiting(response) && !isFinishedLike(response)) {
+            String firstMsg = response.getResponseMessage();
+            boolean messageMentionsRegularVoice = firstMsg != null
+                    && firstMsg.toLowerCase().contains("обычная озвучка");
+            boolean refused = response.getResponseStatusValue() == 0 /* FAILED */;
+            if (messageMentionsRegularVoice || refused) {
+                Logger.printDebug(() -> "Lively voice not available for this video, falling back to standard voice");
+                response = YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false);
+                if (messageMentionsRegularVoice) {
+                    Utils.showToastShort("Живой голос недоступен для этого видео, включена стандартная озвучка");
+                }
+                livelyDisabled = true;
+            }
+        }
+
+        response = handleAudioRequested(response, videoUrl, videoId, originalLang, loadLang, duration);
+
+        if (isFinishedLike(response)) {
+            return attachYandexAudio(videoId, loadLang, response.getTranslationUrl());
+        }
+
+        // Poll safely while Yandex backend is generating the audio
+        int retries = 0;
+        while (isWaiting(response) && retries < YANDEX_MAX_POLL_ATTEMPTS) {
+            if (!yandexStillRelevant(videoId)) {
+                Logger.printDebug(() -> "Aborting Yandex polling: video changed or session inactive");
+                return false;
+            }
+            if (retries == 0) {
+                showYandexWaitingToast(response);
+            }
+            long waitMs = (retries == 0 && response.getRemainingTime() > 0)
+                    ? Math.max(10_000L, Math.min(response.getRemainingTime() * 1000L, 45_000L))
+                    : YANDEX_POLL_INTERVAL_MS;
+            try {
+                Thread.sleep(waitMs);
+            } catch (InterruptedException e) {
+                return false;
+            }
+            if (!yandexStillRelevant(videoId)) {
+                return false;
+            }
+            retries++;
+            final int attemptNo = retries;
+            Logger.printDebug(() -> "Polling Yandex voice-over (" + attemptNo + "/" + YANDEX_MAX_POLL_ATTEMPTS + ") for " + videoId);
+            response = YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration,
+                    livelyDisabled ? false : Settings.VOT_YANDEX_LIVELY_VOICE.get());
+            response = handleAudioRequested(response, videoUrl, videoId, originalLang, loadLang, duration);
+            if (isFinishedLike(response)) {
+                return attachYandexAudio(videoId, loadLang, response.getTranslationUrl());
+            }
+        }
+
+        // Includes "video is already in the target language": the subtitle path detects that
+        // itself and leaves the original audio alone, so fall through instead of going quiet.
+        final String yandexRejection = response == null
+                ? "no response, session or network failure"
+                : response.getResponseStatusValue() + " " + response.getResponseStatus()
+                        + " / " + response.getResponseMessage();
+        Logger.printDebug(() -> "Yandex has no voice-over for " + videoId + " (" + yandexRejection
+                + "), falling back to subtitles TTS");
+        return false;
+    }
+
+    /**
+     * Sends the fail-audio-js fallback for AUDIO_REQUESTED and re-requests the translation,
+     * mirroring {@code @vot.js/core}.
+     *
+     * @return the follow-up response, or null if the fallback could not be delivered.
+     */
+    private static VideoTranslationResponse handleAudioRequested(VideoTranslationResponse response, String videoUrl,
+                                                                 String videoId, String originalLang, String loadLang, double duration) {
+        if (response == null || response.getResponseStatusValue() != 6 /* AUDIO_REQUESTED */) {
+            return response;
+        }
+        Logger.printDebug(() -> "Yandex requested the audio (AUDIO_REQUESTED), sending fail-audio-js");
+        if (!YandexTranslationService.reportAudioUnavailable(videoUrl, videoId, response.getTranslationId())) {
+            return null;
+        }
+        return YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false);
+    }
+
+    /**
+     * Attaches the voice-over stream and takes the player away from the subtitle TTS fallback.
+     *
+     * @return true if this video and language pair is still the one the engine should be playing.
+     */
+    private static boolean attachYandexAudio(String videoId, String loadLang, String audioUrl) {
+        if (!yandexStillRelevant(videoId) || !loadLang.equals(resolveTargetLang())) {
+            return false;
+        }
+        Utils.runOnMainThread(() -> {
+            if (!sessionEnabled || !Settings.VOT_ENABLED.get()
+                    || !videoId.equals(currentVideoId) || !loadLang.equals(resolveTargetLang())) {
+                return;
+            }
+            // Stop and clear the subtitle work before the stream starts: a late translation
+            // callback would otherwise repopulate segments and speak over the voice-over.
+            TranscriptTranslator.requestAbort();
+            TTSPrefetcher.clear();
+            stopTts();
+            segments = new ArrayList<>();
+            lastSpokenIndex = -1;
+            YandexAudioEngine.INSTANCE.prepare(audioUrl);
+            notifyStateChanged();
+        });
+        return true;
+    }
+
+    /** Reports how long Yandex expects the voice-over generation to take. */
+    private static void showYandexWaitingToast(VideoTranslationResponse response) {
+        String msg = response.getResponseMessage();
+        if (msg != null && !msg.trim().isEmpty()) {
+            Utils.showToastShort("⏳ " + msg);
+            return;
+        }
+        int remaining = response.getRemainingTime();
+        if (remaining >= 60) {
+            Utils.showToastShort("⏳ Яндекс генерирует озвучку (~" + (remaining / 60) + " мин)");
+        } else if (remaining > 0) {
+            Utils.showToastShort("⏳ Яндекс генерирует озвучку (~" + remaining + " сек)");
+        } else {
+            Utils.showToastShort("⏳ Яндекс генерирует озвучку...");
+        }
+    }
+
+    private static boolean isFinishedLike(VideoTranslationResponse response) {
+        return response != null && response.getTranslationUrl() != null
+                && !response.getTranslationUrl().isEmpty();
+    }
+
+    private static boolean isWaiting(VideoTranslationResponse response) {
+        if (response == null) return false;
+        int status = response.getResponseStatusValue();
+        return status == 2 || status == 3;
+    }
+
+    private static boolean yandexStillRelevant(String videoId) {
+        return videoId.equals(currentVideoId) && sessionEnabled && Settings.VOT_ENABLED.get()
+                && !PlayerType.getCurrent().isNoneOrHidden() && !ShortsPlayerState.isOpen();
     }
 
     /** Lazily creates the System TTS instance and wires its completion listener. Idempotent. */
@@ -667,10 +1075,18 @@ public class VoiceOverTranslationPatch {
      * cannot change rate in-flight; the next utterance picks up the new value).
      */
     private static void propagatePlaybackSpeedIfChanged() {
-        if (lastAppliedPlaybackSpeed < 0) return;
+        // The subtitle TTS fallback can be speaking while Yandex generates the voice-over, so
+        // route by who actually owns the player rather than by the configured provider.
+        final boolean yandexOwnsPlayer = YANDEX_SERVICE.equals(Settings.VOT_TRANSLATION_SERVICE.get())
+                && YandexAudioEngine.INSTANCE.hasAudioSession();
+        if (lastAppliedPlaybackSpeed < 0 && !yandexOwnsPlayer) return;
         final float current = VideoInformation.getPlaybackSpeed();
         if (current == lastAppliedPlaybackSpeed) return;
         lastAppliedPlaybackSpeed = current;
+        if (yandexOwnsPlayer) {
+            YandexAudioEngine.INSTANCE.setSpeed(current);
+            return;
+        }
         ttsEngine.setPlaybackRate(currentTtsBaseRate * current);
     }
 
@@ -803,7 +1219,12 @@ public class VoiceOverTranslationPatch {
         Logger.printDebug(() -> "stopTts");
         isTestSpeaking = false;
         ttsEngine.stop();
-        if (tts != null) tts.stop();
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Exception ignored) {}
+        }
+        YandexAudioEngine.INSTANCE.stop();
         lastSpokenIndex = -1;
         ttsEndVideoTimeMs = 0;
         scheduledCheckForSegmentStartMs = -1;

@@ -7,8 +7,12 @@
 
 package app.morphe.extension.youtube.videoplayer;
 
+import android.animation.ValueAnimator;
 import android.view.View;
+import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.ImageView;
+
+import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
 
@@ -23,6 +27,9 @@ import app.morphe.extension.youtube.settings.Settings;
 public final class VoiceOverTranslationButton {
 
     private static WeakReference<ImageView> overlayButtonRef = new WeakReference<>(null);
+
+    @Nullable
+    private static ValueAnimator pulseAnimator;
 
     /** Injection point. */
     public static void initializeButton(View controlsView) {
@@ -58,9 +65,34 @@ public final class VoiceOverTranslationButton {
     private static void refreshActivatedState() {
         Utils.verifyOnMainThread();
         try {
-            ImageView overlay = overlayButtonRef.get();
-            if (overlay != null) {
-                PlayerOverlayButton.setToggleState(overlay, VoiceOverTranslationPatch.isSessionEnabled());
+            final boolean isEnabled = VoiceOverTranslationPatch.isSessionEnabled();
+            final boolean isLoading = VoiceOverTranslationPatch.isLoading();
+
+            if (isEnabled && isLoading) {
+                if (pulseAnimator == null) {
+                    pulseAnimator = ValueAnimator.ofInt(70, 255);
+                    pulseAnimator.setDuration(500);
+                    pulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
+                    pulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
+                    pulseAnimator.setInterpolator(new AccelerateDecelerateInterpolator());
+                    pulseAnimator.addUpdateListener(anim -> {
+                        int val = (int) anim.getAnimatedValue();
+                        ImageView iv = overlayButtonRef.get();
+                        if (iv != null) {
+                            iv.setImageAlpha(val);
+                        }
+                    });
+                    pulseAnimator.start();
+                }
+            } else {
+                if (pulseAnimator != null) {
+                    pulseAnimator.cancel();
+                    pulseAnimator = null;
+                }
+                ImageView overlay = overlayButtonRef.get();
+                if (overlay != null) {
+                    PlayerOverlayButton.setToggleState(overlay, isEnabled);
+                }
             }
         } catch (Exception ex) {
             Logger.printException(() -> "refreshActivatedState failure", ex);
