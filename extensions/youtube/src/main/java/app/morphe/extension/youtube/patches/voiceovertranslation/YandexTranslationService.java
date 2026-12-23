@@ -316,7 +316,11 @@ public class YandexTranslationService {
                         return null;
                     }
                     if (responseCode != 200) {
-                        Logger.printException(() -> "Yandex API returned HTTP " + responseCode);
+                        if (responseCode == 400) {
+                            Logger.printDebug(() -> "Yandex API returned HTTP 400");
+                        } else {
+                            Logger.printException(() -> "Yandex API returned HTTP " + responseCode);
+                        }
                         if (responseCode == 400 || responseCode == 401 || responseCode == 403) {
                             resetSession();
                             return null;
