@@ -114,7 +114,7 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 ## 🩹 Patches list
 
 <!-- PATCHES_START -->
-> **[v2.8.0](https://github.com/PerfLite/morphe-patches/releases/tag/v2.8.0)**&nbsp;&nbsp;•&nbsp;&nbsp;`main`&nbsp;&nbsp;•&nbsp;&nbsp;150 patches total
+> **[v2.8.1](https://github.com/PerfLite/morphe-patches/releases/tag/v2.8.1)**&nbsp;&nbsp;•&nbsp;&nbsp;`main`&nbsp;&nbsp;•&nbsp;&nbsp;150 patches total
 <details>
 <summary>📦 YouTube&nbsp;&nbsp;•&nbsp;&nbsp;145 patches</summary>
 <br>

@@ -774,13 +774,21 @@ public class VoiceOverTranslationPatch {
             return true;
         }
 
-        // Lively voice unavailable for this video pair: retry once without it
-        if (Settings.VOT_YANDEX_LIVELY_VOICE.get() && response != null && !isWaiting(response) && !isFinishedLike(response)) {
-            String firstMsg = response.getResponseMessage();
-            boolean messageMentionsRegularVoice = firstMsg != null
-                    && firstMsg.toLowerCase().contains("обычная озвучка");
-            boolean refused = response.getResponseStatusValue() == 0 /* FAILED */;
-            if (messageMentionsRegularVoice || refused) {
+        // Lively voice unavailable (or rejected with HTTP 400 / null response because
+        // "auto" is mapped to "en" for lively requests): retry once with standard voice ("auto").
+        if (Settings.VOT_YANDEX_LIVELY_VOICE.get() && !YandexTranslationService.isRateLimited()) {
+            boolean retryStandard = false;
+            boolean messageMentionsRegularVoice = false;
+            if (response == null) {
+                retryStandard = true;
+            } else if (!isWaiting(response) && !isFinishedLike(response)) {
+                String firstMsg = response.getResponseMessage();
+                messageMentionsRegularVoice = firstMsg != null
+                        && firstMsg.toLowerCase().contains("обычная озвучка");
+                boolean refused = response.getResponseStatusValue() == 0 /* FAILED */;
+                retryStandard = messageMentionsRegularVoice || refused;
+            }
+            if (retryStandard) {
                 Logger.printDebug(() -> "Lively voice not available for this video, falling back to standard voice");
                 response = YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false);
                 if (messageMentionsRegularVoice) {
