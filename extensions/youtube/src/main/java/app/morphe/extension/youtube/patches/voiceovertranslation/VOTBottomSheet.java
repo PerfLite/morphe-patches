@@ -89,7 +89,7 @@ public final class VOTBottomSheet {
             }
         }
 
-        final SheetBottomDialog.SlideDialog[] mainRef = {null};
+        SheetBottomDialog.SlideDialog[] mainRef = {null};
 
         LinearLayout languageRow = makeValueRow(context, str("morphe_vot_caption_language_title"));
         ((TextView) languageRow.getTag()).setText(
@@ -242,10 +242,7 @@ public final class VOTBottomSheet {
         } else if (voice != null && (voice.languageTag.equalsIgnoreCase(VoiceCatalog.getIso639(lang)) || voice.isMultilingual)) {
             valueView.setText(voice.dialogDisplayName);
         } else {
-            String defaultVoiceId = VoiceCatalog.resolve(lang, null);
-            VoiceCatalog.Voice defaultVoice = VoiceCatalog.getVoice(defaultVoiceId);
-            valueView.setText(defaultVoice != null ? defaultVoice.dialogDisplayName
-                    : str("morphe_vot_tts_system"));
+            valueView.setText(VoiceCatalog.getDisplayName(VoiceCatalog.resolve(lang, null)));
         }
     }
 
@@ -278,7 +275,7 @@ public final class VOTBottomSheet {
                 SheetBottomDialog.createSlideDialog(context, pickerRoot);
 
         for (int i = 0; i < entries.length; i++) {
-            final String value = values[i];
+            String value = values[i];
             final boolean isOpenRouter = TRANSLATION_SERVICE_OPENROUTER.equals(value);
 
             LinearLayout row = createCheckedListItem(context, ThemeUtils.getDialogTextColor());
