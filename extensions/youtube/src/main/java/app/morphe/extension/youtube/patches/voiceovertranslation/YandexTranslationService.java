@@ -86,6 +86,10 @@ public class YandexTranslationService {
     }
 
     private static void setupConnectionHeaders(HttpURLConnection conn, String contentType, String signature, String token, String sk) {
+        setupConnectionHeaders(conn, contentType, signature, token, sk, null);
+    }
+
+    private static void setupConnectionHeaders(HttpURLConnection conn, String contentType, String signature, String token, String sk, String oauthToken) {
         if (isProxyEnabled()) {
             try {
                 JSONObject headers = new JSONObject();
@@ -108,6 +112,9 @@ public class YandexTranslationService {
                 }
                 if (sk != null && !sk.isEmpty()) {
                     headers.put("Sec-Vtrans-Sk", sk);
+                }
+                if (oauthToken != null && !oauthToken.isEmpty()) {
+                    headers.put("Authorization", "OAuth " + oauthToken);
                 }
                 String b64 = Base64.encodeToString(headers.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                 conn.setRequestProperty("User-Agent", "vot.js/3.2.1");
@@ -132,6 +139,9 @@ public class YandexTranslationService {
             }
             if (sk != null && !sk.isEmpty()) {
                 conn.setRequestProperty("Sec-Vtrans-Sk", sk);
+            }
+            if (oauthToken != null && !oauthToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "OAuth " + oauthToken);
             }
         }
     }
@@ -227,10 +237,18 @@ public class YandexTranslationService {
     }
 
     public static VideoTranslationResponse translate(String videoUrl, String originalLanguage, String translationLanguage, double originalDuration, boolean useLivelyVoice) {
-        return translate(videoUrl, originalLanguage, translationLanguage, originalDuration, useLivelyVoice, null);
+        return translate(videoUrl, originalLanguage, translationLanguage, originalDuration, useLivelyVoice, null, true);
+    }
+
+    public static VideoTranslationResponse translate(String videoUrl, String originalLanguage, String translationLanguage, double originalDuration, boolean useLivelyVoice, boolean isFirstRequest) {
+        return translate(videoUrl, originalLanguage, translationLanguage, originalDuration, useLivelyVoice, null, isFirstRequest);
     }
 
     public static VideoTranslationResponse translate(String videoUrl, String originalLanguage, String translationLanguage, double originalDuration, boolean useLivelyVoice, String videoTitle) {
+        return translate(videoUrl, originalLanguage, translationLanguage, originalDuration, useLivelyVoice, videoTitle, true);
+    }
+
+    public static VideoTranslationResponse translate(String videoUrl, String originalLanguage, String translationLanguage, double originalDuration, boolean useLivelyVoice, String videoTitle, boolean isFirstRequest) {
         if (isRateLimited()) {
             Logger.printDebug(() -> "Yandex translation skipped due to active rate limit (cooldown)");
             return null;
@@ -267,7 +285,7 @@ public class YandexTranslationService {
                     .setOriginalLanguage(origLang)
                     .setTranslationLanguage(targetLang)
                     .setOriginalDuration(originalDuration > 0 ? originalDuration : 310.0)
-                    .setIsFirstRequest(true)
+                    .setIsFirstRequest(isFirstRequest)
                     .setUnknown0(true)
                     .setUnknown2(true)
                     .setConfigVersion(2)
@@ -295,7 +313,8 @@ public class YandexTranslationService {
                     conn.setReadTimeout(READ_TIMEOUT_MS);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
-                    setupConnectionHeaders(conn, "application/x-protobuf", bodySignature, fullToken, secretKey);
+                    String oauthToken = enableLively ? Settings.VOT_YANDEX_TOKEN.get().trim() : null;
+                    setupConnectionHeaders(conn, "application/x-protobuf", bodySignature, fullToken, secretKey, oauthToken);
 
                     // Write body
                     try (OutputStream os = conn.getOutputStream()) {

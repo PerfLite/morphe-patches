@@ -119,6 +119,27 @@ public final class VOTBottomSheet {
                     VoiceOverTranslationPatch.reloadTranscript();
                 });
 
+        // Yandex account sign-in / sign-out row (WebView OAuth for Lively voice)
+        LinearLayout yandexAccountRow = makeValueRow(context, str("morphe_vot_yandex_account_title"));
+        Runnable refreshYandexAccount = () -> ((TextView) yandexAccountRow.getTag())
+                .setText(YandexAuthDialog.isLoggedIn()
+                        ? str("morphe_vot_yandex_logged_in")
+                        : str("morphe_vot_yandex_login"));
+        refreshYandexAccount.run();
+        yandexAccountRow.setOnClickListener(v -> {
+            if (YandexAuthDialog.isLoggedIn()) {
+                new AlertDialog.Builder(context)
+                        .setTitle(str("morphe_vot_yandex_account_title"))
+                        .setMessage(str("morphe_vot_yandex_logout_confirm"))
+                        .setPositiveButton(str("morphe_vot_yandex_logout"), (d, w) ->
+                                YandexAuthDialog.logout(refreshYandexAccount))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show();
+            } else {
+                YandexAuthDialog.show(context, refreshYandexAccount);
+            }
+        });
+
         // Proxy worker toggle & host — only meaningful for Yandex
         LinearLayout proxyHostRow = makeValueRow(context, str("morphe_vot_proxy_host_title"));
         Runnable refreshProxyHost = () -> ((TextView) proxyHostRow.getTag())
@@ -162,6 +183,7 @@ public final class VOTBottomSheet {
         content.addView(languageRow);
         content.addView(translationRow);
         content.addView(livelyVoiceRow);
+        content.addView(yandexAccountRow);
         content.addView(proxyRow);
         content.addView(proxyHostRow);
         content.addView(engineRow);
@@ -188,6 +210,7 @@ public final class VOTBottomSheet {
         // Show Yandex-specific rows only when Yandex is the selected provider
         boolean isYandex = "yandex".equals(Settings.VOT_TRANSLATION_SERVICE.get());
         livelyVoiceRow.setVisibility(isYandex ? View.VISIBLE : View.GONE);
+        yandexAccountRow.setVisibility(isYandex ? View.VISIBLE : View.GONE);
         proxyRow.setVisibility(isYandex ? View.VISIBLE : View.GONE);
         proxyHostRow.setVisibility(isYandex && Settings.VOT_PROXY_ENABLED.get() ? View.VISIBLE : View.GONE);
         engineRow.setVisibility(isYandex ? View.GONE : View.VISIBLE);

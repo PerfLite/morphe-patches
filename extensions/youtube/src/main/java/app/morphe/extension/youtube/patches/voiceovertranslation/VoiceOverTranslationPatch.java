@@ -37,6 +37,7 @@ import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.utils.ActivityUtils;
 import app.morphe.extension.youtube.patches.PlayerVolumePatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
+import app.morphe.extension.youtube.patches.captions.CaptionTrackRequest;
 import app.morphe.extension.youtube.patches.voiceovertranslation.yandex.Vtrans.VideoTranslationResponse;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.shared.PlayerType;
@@ -77,6 +78,18 @@ public class VoiceOverTranslationPatch {
         @Override
         public boolean isAvailable() {
             return Settings.VOT_TRANSLATION_SERVICE.get().equals(TRANSLATION_SERVICE_OPENROUTER);
+        }
+
+        @Override
+        public List<Setting<?>> getParentSettings() {
+            return List.of(Settings.VOT_TRANSLATION_SERVICE);
+        }
+    }
+
+    public static class YandexServiceAvailability implements Setting.Availability {
+        @Override
+        public boolean isAvailable() {
+            return Settings.VOT_TRANSLATION_SERVICE.get().equals(YANDEX_SERVICE);
         }
 
         @Override
@@ -710,7 +723,11 @@ public class VoiceOverTranslationPatch {
                         TTSPrefetcher.updateVideo(videoId, segments);
                         Logger.printDebug(() -> "Loaded: " + finalFetched.size() + " segments for :" + videoId);
                         if (finalFetched.isEmpty() && sessionEnabled) {
-                            Utils.showSnackbarLong(str("morphe_vot_no_captions"));
+                            if (!isTitleLikelyInTargetScript(loadLang, VideoInformation.getVideoTitle())) {
+                                Utils.showSnackbarLong(str("morphe_vot_no_captions"));
+                            } else {
+                                Logger.printDebug(() -> "Suppressing no-captions notice: video title appears to be in target script (" + loadLang + ")");
+                            }
                         }
                         notifyStateChanged();
                     }
@@ -756,26 +773,25 @@ public class VoiceOverTranslationPatch {
 
         final String videoUrl = "https://youtu.be/" + videoId;
         final double duration = VideoInformation.getVideoLength() / 1000.0;
-        final String originalLang = "auto";
+        final String videoTitle = VideoInformation.getVideoTitle();
+        String detectedLang = CaptionTrackRequest.fetchDefaultAudioLanguage(videoId);
+        if (detectedLang != null && !TranscriptFetcher.isSpokenLanguageDifferent(loadLang, detectedLang)) {
+            Logger.printDebug(() -> "Detected default audio language (" + detectedLang + ") matches target (" + loadLang + "), skipping Yandex");
+            return skipSameLanguageVideo();
+        }
+        final String originalLang = detectedLang != null ? detectedLang : "auto";
         boolean livelyDisabled = false;
 
         VideoTranslationResponse response = YandexTranslationService.translate(
-                videoUrl, originalLang, loadLang, duration, Settings.VOT_YANDEX_LIVELY_VOICE.get());
+                videoUrl, originalLang, loadLang, duration, Settings.VOT_YANDEX_LIVELY_VOICE.get(), videoTitle, true);
 
         // Check if Yandex indicates the video is already in the target language
-        if (response != null && !response.getAllowToTranslateVideo() && response.getResponseMessage() != null
-                && (response.getResponseMessage().toLowerCase().contains("совпадает")
-                    || response.getResponseMessage().toLowerCase().contains("на том же языке"))) {
-            Logger.printDebug(() -> "Video is already in target language according to Yandex, skipping translation");
-            Utils.runOnMainThread(() -> {
-                segments = new ArrayList<>();
-                notifyStateChanged();
-            });
-            return true;
+        if (isSameLanguageResponse(response)) {
+            return skipSameLanguageVideo();
         }
 
-        // Lively voice unavailable (or rejected with HTTP 400 / null response because
-        // "auto" is mapped to "en" for lively requests): retry once with standard voice ("auto").
+        // Lively voice unavailable (or rejected with HTTP 400 / null / FAILED / SESSION_REQUIRED
+        // because "auto" is mapped to "en" or lively requires auth): retry once with standard voice ("auto").
         if (Settings.VOT_YANDEX_LIVELY_VOICE.get() && !YandexTranslationService.isRateLimited()) {
             boolean retryStandard = false;
             boolean messageMentionsRegularVoice = false;
@@ -785,12 +801,16 @@ public class VoiceOverTranslationPatch {
                 String firstMsg = response.getResponseMessage();
                 messageMentionsRegularVoice = firstMsg != null
                         && firstMsg.toLowerCase().contains("обычная озвучка");
-                boolean refused = response.getResponseStatusValue() == 0 /* FAILED */;
+                int statusVal = response.getResponseStatusValue();
+                boolean refused = statusVal == 0 /* FAILED */ || statusVal == 7 /* SESSION_REQUIRED */;
                 retryStandard = messageMentionsRegularVoice || refused;
             }
             if (retryStandard) {
                 Logger.printDebug(() -> "Lively voice not available for this video, falling back to standard voice");
-                response = YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false);
+                response = YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false, videoTitle, true);
+                if (isSameLanguageResponse(response)) {
+                    return skipSameLanguageVideo();
+                }
                 if (messageMentionsRegularVoice) {
                     Utils.showToastShort("Живой голос недоступен для этого видео, включена стандартная озвучка");
                 }
@@ -798,7 +818,10 @@ public class VoiceOverTranslationPatch {
             }
         }
 
-        response = handleAudioRequested(response, videoUrl, videoId, originalLang, loadLang, duration);
+        response = handleAudioRequested(response, videoUrl, videoId, originalLang, loadLang, duration, videoTitle);
+        if (isSameLanguageResponse(response)) {
+            return skipSameLanguageVideo();
+        }
 
         if (isFinishedLike(response)) {
             return attachYandexAudio(videoId, loadLang, response.getTranslationUrl());
@@ -806,15 +829,26 @@ public class VoiceOverTranslationPatch {
 
         // Poll safely while Yandex backend is generating the audio
         int retries = 0;
-        while (isWaiting(response) && retries < YANDEX_MAX_POLL_ATTEMPTS) {
+        int transientFailures = 0;
+        boolean wasWaiting = false;
+        while ((isWaiting(response) || (wasWaiting && isTransientFailure(response, transientFailures)))
+                && retries < YANDEX_MAX_POLL_ATTEMPTS) {
             if (!yandexStillRelevant(videoId)) {
                 Logger.printDebug(() -> "Aborting Yandex polling: video changed or session inactive");
                 return false;
             }
-            if (retries == 0) {
-                showYandexWaitingToast(response);
+            if (isWaiting(response)) {
+                wasWaiting = true;
+                transientFailures = 0;
+                if (retries == 0) {
+                    showYandexWaitingToast(response);
+                }
+            } else {
+                transientFailures++;
+                final int failureNo = transientFailures;
+                Logger.printDebug(() -> "Transient Yandex failure while polling (" + failureNo + "/2), retrying for " + videoId);
             }
-            long waitMs = (retries == 0 && response.getRemainingTime() > 0)
+            long waitMs = (retries == 0 && isWaiting(response) && response.getRemainingTime() > 0)
                     ? Math.max(10_000L, Math.min(response.getRemainingTime() * 1000L, 45_000L))
                     : YANDEX_POLL_INTERVAL_MS;
             try {
@@ -829,8 +863,11 @@ public class VoiceOverTranslationPatch {
             final int attemptNo = retries;
             Logger.printDebug(() -> "Polling Yandex voice-over (" + attemptNo + "/" + YANDEX_MAX_POLL_ATTEMPTS + ") for " + videoId);
             response = YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration,
-                    livelyDisabled ? false : Settings.VOT_YANDEX_LIVELY_VOICE.get());
-            response = handleAudioRequested(response, videoUrl, videoId, originalLang, loadLang, duration);
+                    livelyDisabled ? false : Settings.VOT_YANDEX_LIVELY_VOICE.get(), videoTitle, false);
+            response = handleAudioRequested(response, videoUrl, videoId, originalLang, loadLang, duration, videoTitle);
+            if (isSameLanguageResponse(response)) {
+                return skipSameLanguageVideo();
+            }
             if (isFinishedLike(response)) {
                 return attachYandexAudio(videoId, loadLang, response.getTranslationUrl());
             }
@@ -847,6 +884,64 @@ public class VoiceOverTranslationPatch {
         return false;
     }
 
+    /** Returns true when Yandex reports a retryable transient failure during polling. */
+    private static boolean isTransientFailure(@Nullable VideoTranslationResponse response, int transientFailures) {
+        if (response == null || transientFailures >= 2 || YandexTranslationService.isRateLimited()) {
+            return false;
+        }
+        if (response.getResponseStatusValue() != 0 /* FAILED */) {
+            return false;
+        }
+        if (response.getShouldRetry() > 0) {
+            return true;
+        }
+        String msg = response.getResponseMessage();
+        return msg != null && msg.toLowerCase(Locale.ROOT).contains("попробуйте позже");
+    }
+
+    /** Returns true when Yandex reports that the video is already in the target language. */
+    private static boolean isSameLanguageResponse(VideoTranslationResponse response) {
+        if (response == null || response.getAllowToTranslateVideo()) return false;
+        String msg = response.getResponseMessage();
+        if (msg == null) return false;
+        String lower = msg.toLowerCase();
+        return lower.contains("совпадает") || lower.contains("на том же языке");
+    }
+
+    /** Clears pending segments and leaves original audio playing for same-language videos. */
+    private static boolean skipSameLanguageVideo() {
+        Logger.printDebug(() -> "Video is already in target language according to Yandex, skipping translation");
+        Utils.runOnMainThread(() -> {
+            segments = new ArrayList<>();
+            notifyStateChanged();
+        });
+        return true;
+    }
+
+    /**
+     * Heuristic used only when both Yandex and caption fetching failed (no audio/captions metadata)
+     * to avoid showing a misleading "No captions" notice on videos that are already in the target script.
+     */
+    private static boolean isTitleLikelyInTargetScript(String targetLang, @Nullable String title) {
+        if (title == null || title.isEmpty() || targetLang == null) return false;
+        String base = targetLang.split("-")[0].toLowerCase(Locale.ROOT);
+        boolean isCyrillicTarget = "ru".equals(base) || "uk".equals(base) || "be".equals(base)
+                || "kk".equals(base) || "bg".equals(base) || "sr".equals(base) || "mk".equals(base);
+        if (!isCyrillicTarget) return false;
+
+        int cyrillic = 0;
+        int latin = 0;
+        for (int i = 0; i < title.length(); i++) {
+            char c = title.charAt(i);
+            if (Character.UnicodeBlock.of(c) == Character.UnicodeBlock.CYRILLIC) {
+                cyrillic++;
+            } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                latin++;
+            }
+        }
+        return cyrillic >= 3 && cyrillic >= latin;
+    }
+
     /**
      * Sends the fail-audio-js fallback for AUDIO_REQUESTED and re-requests the translation,
      * mirroring {@code @vot.js/core}.
@@ -854,7 +949,8 @@ public class VoiceOverTranslationPatch {
      * @return the follow-up response, or null if the fallback could not be delivered.
      */
     private static VideoTranslationResponse handleAudioRequested(VideoTranslationResponse response, String videoUrl,
-                                                                 String videoId, String originalLang, String loadLang, double duration) {
+                                                                 String videoId, String originalLang, String loadLang,
+                                                                 double duration, @Nullable String videoTitle) {
         if (response == null || response.getResponseStatusValue() != 6 /* AUDIO_REQUESTED */) {
             return response;
         }
@@ -862,7 +958,7 @@ public class VoiceOverTranslationPatch {
         if (!YandexTranslationService.reportAudioUnavailable(videoUrl, videoId, response.getTranslationId())) {
             return null;
         }
-        return YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false);
+        return YandexTranslationService.translate(videoUrl, originalLang, loadLang, duration, false, videoTitle, false);
     }
 
     /**

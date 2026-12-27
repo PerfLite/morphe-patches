@@ -152,6 +152,81 @@ public final class CaptionTrackRequest {
         return parseCaptions(renderer);
     }
 
+    /**
+     * Fetches the video's default spoken language (base ISO subtag, e.g. "ru", "es", "en")
+     * from InnerTube player metadata, or null if unavailable. Must be called off the main thread.
+     */
+    @Nullable
+    public static String fetchDefaultAudioLanguage(String videoId) {
+        Utils.verifyOffMainThread();
+        try {
+            JSONObject client = new JSONObject()
+                    .put("clientName", "ANDROID")
+                    .put("clientVersion", CLIENT_VERSION);
+            JSONObject body = new JSONObject()
+                    .put("context", new JSONObject().put("client", client))
+                    .put("videoId", videoId);
+
+            HttpURLConnection connection = Requester.openConnection(PLAYER_URL);
+            connection.setRequestMethod("POST");
+            connection.setConnectTimeout(CONNECT_TIMEOUT_MILLISECONDS);
+            connection.setReadTimeout(READ_TIMEOUT_MILLISECONDS);
+            connection.setInstanceFollowRedirects(false);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setRequestProperty("User-Agent", USER_AGENT);
+            connection.setRequestProperty("X-YouTube-Client-Name", "3");
+            connection.setRequestProperty("X-YouTube-Client-Version", CLIENT_VERSION);
+            connection.setDoOutput(true);
+            JSONObject playerResponse;
+            try {
+                Requester.writeBody(connection, body.toString().getBytes(StandardCharsets.UTF_8));
+                playerResponse = new JSONObject(readJson(connection, false));
+            } finally {
+                connection.disconnect();
+            }
+
+            JSONObject streamingData = playerResponse.optJSONObject("streamingData");
+            JSONArray formats = streamingData != null ? streamingData.optJSONArray("adaptiveFormats") : null;
+            if (formats != null) {
+                String firstAudioLang = null;
+                for (int i = 0, len = formats.length(); i < len; i++) {
+                    JSONObject fmt = formats.optJSONObject(i);
+                    JSONObject audioTrack = fmt != null ? fmt.optJSONObject("audioTrack") : null;
+                    if (audioTrack == null) continue;
+                    String id = audioTrack.optString("id", "");
+                    String lang = extractBaseLanguage(id);
+                    if (lang == null) continue;
+                    if (audioTrack.optBoolean("audioIsDefault", false)) {
+                        return lang;
+                    }
+                    if (firstAudioLang == null) {
+                        firstAudioLang = lang;
+                    }
+                }
+                if (firstAudioLang != null) {
+                    return firstAudioLang;
+                }
+            }
+
+            Captions captions = parseCaptions(playerResponse);
+            int idx = captions.defaultIndex();
+            if (idx >= 0 && idx < captions.tracks().size()) {
+                return extractBaseLanguage(captions.tracks().get(idx).languageCode());
+            }
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "Default audio language fetch failed for " + videoId, ex);
+        }
+        return null;
+    }
+
+    @Nullable
+    private static String extractBaseLanguage(@Nullable String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        // Strip audio track suffix (e.g. "ru.4" -> "ru") and region subtag ("es-419" -> "es").
+        String cleaned = raw.split("\\.")[0].split("-")[0].trim().toLowerCase(Locale.ROOT);
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
     static Captions parseCaptions(JSONObject playerResponse) throws JSONException {
         JSONObject renderer = playerResponse.optJSONObject("captions");
         if (renderer != null) {

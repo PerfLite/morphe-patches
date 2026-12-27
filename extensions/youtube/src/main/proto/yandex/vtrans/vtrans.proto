@@ -45,6 +45,7 @@ enum VideoTranslationResponseStatus {
   LONG_WAITING = 3;
   PART_CONTENT = 5;
   AUDIO_REQUESTED = 6;
+  SESSION_REQUIRED = 7;
 }
 
 message VideoTranslationResponse {

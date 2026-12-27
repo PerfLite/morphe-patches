@@ -2852,6 +2852,15 @@ AVC (H.264)
   <string name="morphe_vot_original_audio_volume_title">Громкость оригинального аудио</string>
   <string name="morphe_vot_translation_service_title">Поставщик перевода</string>
   <string name="morphe_vot_yandex_lively_voice_title">Живой голос (Яндекс)</string>
+  <string name="morphe_vot_yandex_account_title">Аккаунт Яндекса</string>
+  <string name="morphe_vot_yandex_login">Войти</string>
+  <string name="morphe_vot_yandex_logout">Выйти</string>
+  <string name="morphe_vot_yandex_logged_in">Вход выполнен</string>
+  <string name="morphe_vot_yandex_logout_confirm">Выйти из аккаунта Яндекса?</string>
+  <string name="morphe_vot_yandex_login_success">Вход в Яндекс выполнен</string>
+  <string name="morphe_vot_yandex_logout_success">Выход из Яндекса выполнен</string>
+  <string name="morphe_vot_yandex_token_title">OAuth-токен Яндекса</string>
+  <string name="morphe_vot_yandex_token_summary">Необязательный токен для «Живого голоса» Яндекса (убирает ошибку SESSION_REQUIRED)</string>
   <string name="morphe_vot_proxy_title">Прокси-сервер (VOT Worker)</string>
   <string name="morphe_vot_proxy_host_title">Адрес worker прокси</string>
   <string name="morphe_vot_translation_volume_title">Громкость перевода</string>

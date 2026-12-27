@@ -26,7 +26,7 @@
 
 | File / Файл | Description / Описание | Link / Ссылка |
 |---|---|---|
-| `patches-2.8.1.mpp` | Morphe patches bundle for YouTube · Набор патчей Morphe для YouTube | [Download](https://github.com/PerfLite/morphe-patches/releases/latest/download/patches-2.8.1.mpp) |
+| `patches-2.8.2.mpp` | Morphe patches bundle for YouTube · Набор патчей Morphe для YouTube | [Download](https://github.com/PerfLite/morphe-patches/releases/latest/download/patches-2.8.2.mpp) |
 
 > Older versions and changelogs: [Releases](https://github.com/PerfLite/morphe-patches/releases) ·
 > Старые версии и список изменений: [Релизы](https://github.com/PerfLite/morphe-patches/releases)
@@ -54,7 +54,7 @@ https://github.com/PerfLite/morphe-patches
 ```
 
 Or install manually:
-1. Download `patches-2.8.1.mpp` from [Releases](https://github.com/PerfLite/morphe-patches/releases/latest).
+1. Download `patches-2.8.2.mpp` from [Releases](https://github.com/PerfLite/morphe-patches/releases/latest).
 2. Import the bundle into Morphe Manager.
 3. Select supported YouTube APK (e.g., 21.30.216) and patch.
 
@@ -93,7 +93,7 @@ https://github.com/PerfLite/morphe-patches
 ```
 
 Или вручную:
-1. Скачайте `patches-2.8.1.mpp` со страницы [Релизы](https://github.com/PerfLite/morphe-patches/releases/latest).
+1. Скачайте `patches-2.8.2.mpp` со страницы [Релизы](https://github.com/PerfLite/morphe-patches/releases/latest).
 2. Импортируйте файл бандла в Morphe Manager.
 3. Выберите поддерживаемый APK YouTube (например, 21.30.216) и запустите патчинг.
 
@@ -114,7 +114,7 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 ## 🩹 Patches list
 
 <!-- PATCHES_START -->
-> **[v2.8.1](https://github.com/PerfLite/morphe-patches/releases/tag/v2.8.1)**&nbsp;&nbsp;•&nbsp;&nbsp;`main`&nbsp;&nbsp;•&nbsp;&nbsp;150 patches total
+> **[v2.8.2](https://github.com/PerfLite/morphe-patches/releases/tag/v2.8.2)**&nbsp;&nbsp;•&nbsp;&nbsp;`main`&nbsp;&nbsp;•&nbsp;&nbsp;150 patches total
 <details>
 <summary>📦 YouTube&nbsp;&nbsp;•&nbsp;&nbsp;145 patches</summary>
 <br>

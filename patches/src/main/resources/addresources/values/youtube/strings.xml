@@ -3056,6 +3056,15 @@ Tap here to open OpenRouter.ai"</string>
     <string name="morphe_vot_service_google" translatable="false">Google Translate</string>
     <string name="morphe_vot_service_yandex" translatable="false">Yandex</string>
     <string name="morphe_vot_yandex_lively_voice_title">Lively voice (Yandex)</string>
+    <string name="morphe_vot_yandex_account_title">Yandex account</string>
+    <string name="morphe_vot_yandex_login">Sign in</string>
+    <string name="morphe_vot_yandex_logout">Sign out</string>
+    <string name="morphe_vot_yandex_logged_in">Signed in</string>
+    <string name="morphe_vot_yandex_logout_confirm">Sign out of your Yandex account?</string>
+    <string name="morphe_vot_yandex_login_success">Signed in to Yandex</string>
+    <string name="morphe_vot_yandex_logout_success">Signed out of Yandex</string>
+    <string name="morphe_vot_yandex_token_title">Yandex OAuth token</string>
+    <string name="morphe_vot_yandex_token_summary">Optional token for Yandex Lively voice (avoids login requirement)</string>
     <string name="morphe_vot_proxy_title">Proxy server (VOT Worker)</string>
     <string name="morphe_vot_proxy_host_title">Worker proxy address</string>
     <string name="morphe_vot_service_mymemory" translatable="false">MyMemory</string>

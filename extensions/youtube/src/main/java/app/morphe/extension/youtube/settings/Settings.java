@@ -140,6 +140,7 @@ import app.morphe.extension.youtube.patches.spoof.SpoofVideoStreamsPatch.SpoofCl
 import app.morphe.extension.youtube.patches.theme.ThemePatch.RiveSplashScreenDurationAvailability;
 import app.morphe.extension.youtube.patches.voiceovertranslation.VoiceOverTranslationPatch.MyMemoryServiceAvailability;
 import app.morphe.extension.youtube.patches.voiceovertranslation.VoiceOverTranslationPatch.OpenRouterServiceAvailability;
+import app.morphe.extension.youtube.patches.voiceovertranslation.VoiceOverTranslationPatch.YandexServiceAvailability;
 import app.morphe.extension.youtube.sponsorblock.SponsorBlockChapters.ChaptersMode;
 import app.morphe.extension.youtube.sponsorblock.SponsorBlockSettings;
 import app.morphe.extension.youtube.sponsorblock.YouTubeSponsorBlockConfig;
@@ -1296,6 +1297,7 @@ public class Settings extends SharedYouTubeSettings {
     public static final StringSetting VOT_MYMEMORY_EMAIL = new StringSetting("morphe_vot_mymemory_email", "", new MyMemoryServiceAvailability());
     public static final BooleanSetting VOT_USE_NATIVE_TTS = new BooleanSetting("morphe_vot_use_native_tts", FALSE, parent(VOT_ENABLED));
     public static final BooleanSetting VOT_YANDEX_LIVELY_VOICE = new BooleanSetting("morphe_vot_yandex_lively_voice", FALSE, parent(VOT_ENABLED));
+    public static final StringSetting VOT_YANDEX_TOKEN = new StringSetting("morphe_vot_yandex_token", "", ImportExport.INCLUDE_SENSITIVE, new YandexServiceAvailability());
     public static final BooleanSetting VOT_PROXY_ENABLED = new BooleanSetting("morphe_vot_proxy_enabled", TRUE, true, parent(VOT_ENABLED));
     public static final StringSetting VOT_PROXY_HOST = new StringSetting("morphe_vot_proxy_host", "vot-worker.eu.cc", true, parent(VOT_ENABLED));
     public static final BooleanSetting VOT_SHOW_HTTP_ERROR_DIALOG = new BooleanSetting("morphe_vot_show_http_error_dialog", TRUE);
