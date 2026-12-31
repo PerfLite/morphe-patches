@@ -17,6 +17,7 @@ import android.graphics.RecordingCanvas;
 import android.graphics.Rect;
 import android.graphics.RenderEffect;
 import android.graphics.RenderNode;
+import android.graphics.RuntimeShader;
 import android.graphics.Shader;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -39,16 +40,19 @@ import app.morphe.extension.shared.ui.glass.GlassBackdrop;
 import app.morphe.extension.youtube.settings.Settings;
 
 /**
- * Draws a full-width bottom navigation bar with a neutral progressive vertical GPU blur
- * matching PerfHub's HazeProgressive style (blur radius ramping 0 -> 24dp top-to-bottom,
- * subtle tint, and vertical gradient overlay — without color saturation or brightness shifts).
- * Uses clipped RenderNode blur strips instead of saveLayer+DST_IN so Android 12-17 HWUI
- * always renders the blur cleanly.
+ * Draws a full-width bottom navigation bar with a neutral, seamless progressive vertical GPU
+ * blur matching PerfHub's HazeProgressive style (blur radius ramping smoothly 0 -> 24dp
+ * top-to-bottom, transparent backdrop, subtle tint, and vertical gradient overlay — without
+ * color saturation or brightness shifts).
+ * <p>
+ * On Android 13+ (API 33+), uses a single padded source RenderNode blurred into 3 overlapping
+ * RenderNodes masked continuously per pixel via AGSL RuntimeShader (zero seams, zero
+ * saveLayer+DST_IN issues). Android 12 falls back to padded RenderNode blur strips.
  */
 @SuppressWarnings("unused")
 public final class BlurNavigationBarPatch {
 
-    // Exact PerfHub theme colors (Theme.kt).
+    // Exact PerfHub theme colors and opacities (Theme.kt + PerfHubNavHost.kt).
     private static final int DARK_BG_COLOR = Color.parseColor("#0D1117");
     private static final int LIGHT_BG_COLOR = Color.WHITE;
     private static final float DARK_TINT_ALPHA = 0.12f;
@@ -57,10 +61,30 @@ public final class BlurNavigationBarPatch {
     private static final float LIGHT_GRADIENT_ALPHA = 0.60f;
     private static final float FALLBACK_GRADIENT_ALPHA = 0.85f;
     private static final float MAX_DIVIDER_HEIGHT_DP = 2f;
+    private static final float MAX_BLUR_DP = 24f;
 
-    // Progressive blur bands from top to bottom (matching HazeProgressive.verticalGradient 0 -> 1).
-    private static final float[] BAND_BLUR_DP = {6f, 12f, 18f, 24f};
-    private static final float[] BAND_ALPHA = {0.45f, 0.72f, 0.90f, 1.0f};
+    // Smooth overlapping blur layers for Android 13+ AGSL progressive ramp (0 -> 24dp).
+    private static final float[] AGSL_BLUR_DP = {6f, 14f, 24f};
+    private static final float[] AGSL_EDGE_START = {0.00f, 0.15f, 0.35f};
+    private static final float[] AGSL_EDGE_END = {0.45f, 0.75f, 1.00f};
+
+    // AGSL vertical smoothstep alpha mask applied after each Gaussian blur pass.
+    private static final String PROGRESSIVE_MASK_SHADER = """
+            uniform shader content;
+            uniform float uPadTop;
+            uniform float uHeight;
+            uniform float uEdge0;
+            uniform float uEdge1;
+            half4 main(float2 coord) {
+                float t = clamp((coord.y - uPadTop) / max(uHeight, 1.0), 0.0, 1.0);
+                float a = smoothstep(uEdge0, uEdge1, t);
+                return content.eval(coord) * a;
+            }
+            """;
+
+    // Android 12 (API 31-32) fallback bands (starting near-transparent for soft top edge).
+    private static final float[] BAND_BLUR_DP = {4f, 8f, 12f, 16f, 20f, 24f};
+    private static final float[] BAND_ALPHA = {0.18f, 0.38f, 0.58f, 0.76f, 0.90f, 1.00f};
 
     private static final boolean ENABLED = isPatchIncluded()
             && Settings.BLUR_NAVIGATION_BAR.get()
@@ -167,75 +191,191 @@ public final class BlurNavigationBarPatch {
         return (color & 0x00FFFFFF) | (a << 24);
     }
 
+    private interface BackdropRenderer {
+        String modeName();
+
+        void draw(Canvas canvas, View target, List<View> sources);
+    }
+
     /**
-     * Multi-band neutral GPU Gaussian blur renderer. Avoids saveLayer+DST_IN so HWUI
-     * on Android 12+ always displays the blurred backdrop reliably.
+     * Android 13+ (API 33+) seamless progressive Gaussian blur renderer.
+     * Records views behind the bar once into a top-padded source RenderNode with a transparent
+     * background, then composites 3 overlapping blurred layers masked continuously per pixel
+     * using an AGSL smoothstep vertical ramp.
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private static final class AgslProgressiveBackdrop implements BackdropRenderer {
+        private static int recordingDepth;
+
+        private final int padTopPx;
+        private final RenderNode sourceNode = new RenderNode("perfhub_blur_src");
+        private final RenderNode[] blurNodes = new RenderNode[AGSL_BLUR_DP.length];
+        private final float[] blurPx = new float[AGSL_BLUR_DP.length];
+        private final RuntimeShader[] maskShaders = new RuntimeShader[AGSL_BLUR_DP.length];
+        private final int[] targetLocation = new int[2];
+        private final int[] sourceLocation = new int[2];
+        private int lastHeight = -1;
+
+        AgslProgressiveBackdrop(float density) {
+            this.padTopPx = Math.max(1, (int) Math.ceil(MAX_BLUR_DP * density));
+            for (int i = 0; i < AGSL_BLUR_DP.length; i++) {
+                blurPx[i] = AGSL_BLUR_DP[i] * density;
+                blurNodes[i] = new RenderNode("perfhub_blur_layer_" + i);
+                maskShaders[i] = new RuntimeShader(PROGRESSIVE_MASK_SHADER);
+            }
+        }
+
+        @Override
+        public String modeName() {
+            return "agsl";
+        }
+
+        private void ensureEffects(int height) {
+            if (height == lastHeight) {
+                return;
+            }
+            lastHeight = height;
+            for (int i = 0; i < blurNodes.length; i++) {
+                RuntimeShader shader = maskShaders[i];
+                shader.setFloatUniform("uPadTop", (float) padTopPx);
+                shader.setFloatUniform("uHeight", (float) height);
+                shader.setFloatUniform("uEdge0", AGSL_EDGE_START[i]);
+                shader.setFloatUniform("uEdge1", AGSL_EDGE_END[i]);
+                RenderEffect blur = RenderEffect.createBlurEffect(
+                        blurPx[i], blurPx[i], Shader.TileMode.CLAMP);
+                RenderEffect mask = RenderEffect.createRuntimeShaderEffect(shader, "content");
+                blurNodes[i].setRenderEffect(RenderEffect.createChainEffect(mask, blur));
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas, View target, List<View> sources) {
+            int width = target.getWidth();
+            int height = target.getHeight();
+            if (width <= 0 || height <= 0 || recordingDepth > 0) {
+                return;
+            }
+
+            ensureEffects(height);
+            int totalHeight = height + padTopPx;
+            target.getLocationInWindow(targetLocation);
+
+            recordingDepth++;
+            try {
+                // Record live backdrop once with top padding so the blur kernel samples real
+                // pixels above the bar edge and never smears an artificial cut line.
+                sourceNode.setPosition(0, 0, width, totalHeight);
+                RecordingCanvas srcCanvas = sourceNode.beginRecording(width, totalHeight);
+                try {
+                    for (View source : sources) {
+                        source.getLocationInWindow(sourceLocation);
+                        int saveCount = srcCanvas.save();
+                        srcCanvas.translate(
+                                sourceLocation[0] - targetLocation[0],
+                                sourceLocation[1] - targetLocation[1] + padTopPx);
+                        GlassBackdrop.drawWithoutSurfaceViews(srcCanvas, source);
+                        srcCanvas.restoreToCount(saveCount);
+                    }
+                } finally {
+                    sourceNode.endRecording();
+                }
+
+                int clipSave = canvas.save();
+                canvas.clipRect(0, 0, width, height);
+                for (RenderNode blurNode : blurNodes) {
+                    blurNode.setPosition(0, -padTopPx, width, height);
+                    RecordingCanvas layerCanvas = blurNode.beginRecording(width, totalHeight);
+                    layerCanvas.drawRenderNode(sourceNode);
+                    blurNode.endRecording();
+                    canvas.drawRenderNode(blurNode);
+                }
+                canvas.restoreToCount(clipSave);
+            } finally {
+                recordingDepth--;
+            }
+        }
+    }
+
+    /**
+     * Android 12 (API 31-32) fallback using a shared top-padded source RenderNode clipped into
+     * 6 transparent blur bands so strip boundaries never smear via CLAMP.
      */
     @RequiresApi(Build.VERSION_CODES.S)
-    private static final class ProgressiveBlurBackdrop {
+    private static final class BandedProgressiveBackdrop implements BackdropRenderer {
         private static final boolean RENEW_BLUR = Build.VERSION.SDK_INT == Build.VERSION_CODES.S;
         private static int recordingDepth;
 
+        private final int padTopPx;
+        private final RenderNode sourceNode = new RenderNode("perfhub_blur_src_v12");
         private final RenderNode[] nodes = new RenderNode[BAND_BLUR_DP.length];
         private final float[] blurPx = new float[BAND_BLUR_DP.length];
         private final int[] targetLocation = new int[2];
         private final int[] sourceLocation = new int[2];
 
-        ProgressiveBlurBackdrop(float density) {
+        BandedProgressiveBackdrop(float density) {
+            this.padTopPx = Math.max(1, (int) Math.ceil(MAX_BLUR_DP * density));
             for (int i = 0; i < BAND_BLUR_DP.length; i++) {
                 blurPx[i] = BAND_BLUR_DP[i] * density;
-                nodes[i] = new RenderNode("perfhub_blur_" + i);
+                nodes[i] = new RenderNode("perfhub_blur_band_" + i);
                 nodes[i].setAlpha(BAND_ALPHA[i]);
                 nodes[i].setRenderEffect(RenderEffect.createBlurEffect(
                         blurPx[i], blurPx[i], Shader.TileMode.CLAMP));
             }
         }
 
-        void draw(Canvas canvas, View target, List<View> sources, int baseColor) {
+        @Override
+        public String modeName() {
+            return "bands";
+        }
+
+        @Override
+        public void draw(Canvas canvas, View target, List<View> sources) {
             int width = target.getWidth();
             int height = target.getHeight();
-            if (width <= 0 || height <= 0) {
-                return;
-            }
-            if (recordingDepth > 0) {
-                canvas.drawColor(baseColor);
+            if (width <= 0 || height <= 0 || recordingDepth > 0) {
                 return;
             }
 
+            int totalHeight = height + padTopPx;
             target.getLocationInWindow(targetLocation);
             int bandCount = nodes.length;
+
             recordingDepth++;
             try {
+                sourceNode.setPosition(0, 0, width, totalHeight);
+                RecordingCanvas srcCanvas = sourceNode.beginRecording(width, totalHeight);
+                try {
+                    for (View source : sources) {
+                        source.getLocationInWindow(sourceLocation);
+                        int saveCount = srcCanvas.save();
+                        srcCanvas.translate(
+                                sourceLocation[0] - targetLocation[0],
+                                sourceLocation[1] - targetLocation[1] + padTopPx);
+                        GlassBackdrop.drawWithoutSurfaceViews(srcCanvas, source);
+                        srcCanvas.restoreToCount(saveCount);
+                    }
+                } finally {
+                    sourceNode.endRecording();
+                }
+
                 for (int i = 0; i < bandCount; i++) {
                     int top = (height * i) / bandCount;
                     int bottom = (height * (i + 1)) / bandCount;
-                    int bandHeight = bottom - top;
-                    if (bandHeight <= 0) continue;
+                    if (bottom <= top) continue;
 
                     RenderNode node = nodes[i];
-                    node.setPosition(0, top, width, bottom);
-                    RecordingCanvas recording = node.beginRecording(width, bandHeight);
-                    recording.drawColor(baseColor);
-                    // Translate so sources align with this band's local top edge.
-                    recording.translate(0f, -top);
-                    try {
-                        for (View source : sources) {
-                            source.getLocationInWindow(sourceLocation);
-                            int saveCount = recording.save();
-                            recording.translate(
-                                    sourceLocation[0] - targetLocation[0],
-                                    sourceLocation[1] - targetLocation[1]);
-                            GlassBackdrop.drawWithoutSurfaceViews(recording, source);
-                            recording.restoreToCount(saveCount);
-                        }
-                    } finally {
-                        node.endRecording();
-                    }
+                    node.setPosition(0, -padTopPx, width, height);
+                    RecordingCanvas recording = node.beginRecording(width, totalHeight);
+                    recording.drawRenderNode(sourceNode);
+                    node.endRecording();
                     if (RENEW_BLUR) {
                         node.setRenderEffect(RenderEffect.createBlurEffect(
                                 blurPx[i], blurPx[i], Shader.TileMode.CLAMP));
                     }
+                    int clipSave = canvas.save();
+                    canvas.clipRect(0, top, width, bottom);
                     canvas.drawRenderNode(node);
+                    canvas.restoreToCount(clipSave);
                 }
             } finally {
                 recordingDepth--;
@@ -250,17 +390,19 @@ public final class BlurNavigationBarPatch {
         private final Paint gradientPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final List<View> sources = new ArrayList<>();
         @Nullable
-        private final Object backdropObj;
+        private final BackdropRenderer backdrop;
         private int lastHeight = -1;
         private boolean lastDarkMode;
 
         PerfHubBlurDrawable(View target) {
             this.targetRef = new WeakReference<>(target);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                float density = target.getResources().getDisplayMetrics().density;
-                backdropObj = new ProgressiveBlurBackdrop(density);
+            float density = target.getResources().getDisplayMetrics().density;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                backdrop = new AgslProgressiveBackdrop(density);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                backdrop = new BandedProgressiveBackdrop(density);
             } else {
-                backdropObj = null;
+                backdrop = null;
             }
         }
 
@@ -299,10 +441,9 @@ public final class BlurNavigationBarPatch {
             }
 
             boolean isDark = Utils.isDarkModeEnabled();
-            int bg = isDark ? DARK_BG_COLOR : LIGHT_BG_COLOR;
             updateShaders(height, isDark);
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropObj != null && canvas.isHardwareAccelerated()) {
+            if (backdrop != null && canvas.isHardwareAccelerated()) {
                 sources.clear();
                 GlassBackdrop.collectViewsBehind(target, null, sources);
                 if (!loggedOnce) {
@@ -310,11 +451,13 @@ public final class BlurNavigationBarPatch {
                     final int srcCount = sources.size();
                     final int tw = width;
                     final int th = height;
+                    final String mode = backdrop.modeName();
                     Logger.printDebug(() -> "PerfHubBlur draw " + tw + "x" + th
-                            + " sources=" + srcCount + " hw=" + canvas.isHardwareAccelerated());
+                            + " mode=" + mode + " sources=" + srcCount
+                            + " hw=" + canvas.isHardwareAccelerated());
                 }
                 if (!sources.isEmpty()) {
-                    ((ProgressiveBlurBackdrop) backdropObj).draw(canvas, target, sources, bg);
+                    backdrop.draw(canvas, target, sources);
                 }
             }
 
