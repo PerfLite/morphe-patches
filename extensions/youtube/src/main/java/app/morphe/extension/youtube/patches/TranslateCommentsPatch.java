@@ -23,6 +23,7 @@ import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,10 +48,10 @@ public final class TranslateCommentsPatch {
     private static final boolean ENABLED = isPatchIncluded() && Settings.TRANSLATE_COMMENTS.get();
     private static final String BUTTON_TAG = "morphe_inline_translate_comment_btn";
     private static final String STATE_TAG = "morphe_inline_translate_comment_state";
-    private static final String COMMENT_THREAD_PREFIX = "comment_thread.e";
-    private static final String COMMENT_PREFIX = "comment.e";
+    private static final String LAYOUT_TAG = "morphe_inline_translate_comment_layout";
     private static final int MIN_COMMENT_TEXT_LENGTH = 4;
     private static final AtomicInteger nextRequestId = new AtomicInteger(1);
+    private static final AtomicInteger debugSeenCount = new AtomicInteger(0);
 
     private static final class CommentState {
         int requestId;
@@ -71,6 +72,7 @@ public final class TranslateCommentsPatch {
     static {
         if (ENABLED) {
             RenderNextElementsPatch.addOnRootViewAttachedListener(TranslateCommentsPatch::onRenderNextRootAttached);
+            Logger.printDebug(() -> "TranslateCommentsPatch initialized (RenderNext listener registered)");
         }
     }
 
@@ -91,17 +93,43 @@ public final class TranslateCommentsPatch {
         if (!ENABLED || !(rootView instanceof ViewGroup rootGroup)) {
             return;
         }
+        // Register a layout listener once so recycled comment cards update once Yoga finishes measuring.
+        if (rootGroup.getTag(R_ID_LAYOUT()) == null) {
+            rootGroup.setTag(R_ID_LAYOUT(), Boolean.TRUE);
+            rootGroup.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if (v instanceof ViewGroup vg && vg.getWidth() > 0 && vg.getHeight() > 0) {
+                    try {
+                        attachOrUpdateButton(vg);
+                    } catch (Exception ex) {
+                        Logger.printDebug(() -> "Inline comment translate layout failure", ex);
+                    }
+                }
+            });
+        }
         rootGroup.post(() -> {
             try {
                 attachOrUpdateButton(rootGroup);
             } catch (Exception ex) {
-                Logger.printDebug(() -> "Inline comment translate attach failure", ex);
+                Logger.printDebug(() -> "Inline comment translate post failure", ex);
             }
         });
     }
 
+    private static boolean isCommentIdentifier(@Nullable String identifier) {
+        if (identifier == null) return false;
+        String lower = identifier.toLowerCase(Locale.ROOT);
+        if (!lower.contains("comment")) return false;
+        return !lower.contains("composer")
+                && !lower.contains("header")
+                && !lower.contains("sort")
+                && !lower.contains("teaser")
+                && !lower.contains("count")
+                && !lower.contains("banner")
+                && !lower.contains("dialog");
+    }
+
     private static void attachOrUpdateButton(ViewGroup rootGroup) {
-        if (!rootGroup.isAttachedToWindow()) {
+        if (!rootGroup.isAttachedToWindow() || rootGroup.getWidth() <= 0 || rootGroup.getHeight() <= 0) {
             return;
         }
         byte[] element = RenderNextElementsPatch.getRootViewElement(rootGroup);
@@ -110,15 +138,23 @@ public final class TranslateCommentsPatch {
             return;
         }
         String identifier = RenderNextElementsPatch.findElementIdentifier(element);
-        if (identifier == null
-                || (!identifier.startsWith(COMMENT_THREAD_PREFIX) && !identifier.startsWith(COMMENT_PREFIX))) {
+        if (identifier != null && identifier.toLowerCase(Locale.ROOT).contains("comment")
+                && debugSeenCount.incrementAndGet() <= 15) {
+            Logger.printDebug(() -> "TranslateComments seen element: " + identifier
+                    + " size=" + rootGroup.getWidth() + "x" + rootGroup.getHeight());
+        }
+        if (!isCommentIdentifier(identifier)) {
             hideButton(rootGroup);
             return;
         }
 
-        // Find the comment body text and check if YouTube already rendered a native translate button.
         TargetComment target = findCommentTarget(rootGroup);
         if (target == null || target.hasNativeTranslateButton) {
+            if (debugSeenCount.get() <= 20) {
+                final String reason = target == null ? "no-target" : "has-native";
+                final String id = identifier;
+                Logger.printDebug(() -> "TranslateComments skip " + id + ": " + reason);
+            }
             hideButton(rootGroup);
             return;
         }
@@ -150,8 +186,6 @@ public final class TranslateCommentsPatch {
                 ? Color.parseColor("#AAAAAA")
                 : Color.parseColor("#606060"));
         button.setVisibility(View.VISIBLE);
-
-        // Place neatly at the bottom-right of the comment card, aligned with action buttons row.
         positionButton(rootGroup, button, target.bounds);
     }
 
@@ -179,41 +213,36 @@ public final class TranslateCommentsPatch {
         Rect bestBounds = null;
         boolean hasNativeTranslate = false;
 
-        List<View> stack = new java.util.ArrayList<>();
+        List<View> stack = new ArrayList<>();
         stack.add(rootGroup);
         while (!stack.isEmpty()) {
             View v = stack.remove(stack.size() - 1);
-            if (BUTTON_TAG.equals(v.getTag())) {
+            if (BUTTON_TAG.equals(v.getTag()) || v.getVisibility() != View.VISIBLE) {
                 continue;
             }
-            if (v.getVisibility() != View.VISIBLE) {
-                continue;
-            }
-            if (RenderNextElementsPatch.isRenderNextView(v)) {
-                for (ElementHostsPatch.DrawnText drawn : ElementHostsPatch.getDrawnTexts(v)) {
-                    CharSequence raw = drawn.text();
-                    if (raw == null) continue;
-                    String text = raw.toString().replace("\uFEFF", "").trim();
-                    if (text.isEmpty()) continue;
+            for (ElementHostsPatch.DrawnText drawn : ElementHostsPatch.getDrawnTexts(v)) {
+                CharSequence raw = drawn.text();
+                if (raw == null) continue;
+                String text = raw.toString().replace("\uFEFF", "").trim();
+                if (text.isEmpty()) continue;
 
-                    String lower = text.toLowerCase(Locale.ROOT);
-                    if (lower.startsWith("перевести на ") || lower.startsWith("translate to ")
-                            || lower.equals("показать оригинал") || lower.equals("see original")) {
-                        hasNativeTranslate = true;
-                        continue;
-                    }
-                    if (isMetadataText(lower, text)) {
-                        continue;
-                    }
-                    if (drawn.unit() != null && text.length() >= MIN_COMMENT_TEXT_LENGTH
-                            && (bestText == null || text.length() > bestText.length())) {
-                        bestText = text;
-                        bestUnit = drawn.unit();
-                        bestHost = v;
-                        Rect r = new Rect(drawn.bounds());
-                        rootGroup.offsetDescendantRectToMyCoords(v, r);
-                        bestBounds = r;
-                    }
+                String lower = text.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("перевести на ") || lower.startsWith("translate to ")
+                        || lower.equals("показать оригинал") || lower.equals("see original")) {
+                    hasNativeTranslate = true;
+                    continue;
+                }
+                if (isMetadataText(lower, text)) {
+                    continue;
+                }
+                if (drawn.unit() != null && text.length() >= MIN_COMMENT_TEXT_LENGTH
+                        && (bestText == null || text.length() > bestText.length())) {
+                    bestText = text;
+                    bestUnit = drawn.unit();
+                    bestHost = v;
+                    Rect r = new Rect(drawn.bounds());
+                    rootGroup.offsetDescendantRectToMyCoords(v, r);
+                    bestBounds = r;
                 }
             }
             if (v instanceof ViewGroup group) {
@@ -237,7 +266,6 @@ public final class TranslateCommentsPatch {
                 || lower.endsWith(" reply") || lower.endsWith(" replies")) {
             return true;
         }
-        // Skip pure numeric counts and timestamps like "12 дн. назад" or "2 weeks ago".
         boolean hasLetter = false;
         for (int i = 0; i < text.length(); i++) {
             if (Character.isLetter(text.charAt(i))) {
@@ -295,6 +323,10 @@ public final class TranslateCommentsPatch {
         return STATE_TAG.hashCode() | 0x01000000;
     }
 
+    private static int R_ID_LAYOUT() {
+        return LAYOUT_TAG.hashCode() | 0x02000000;
+    }
+
     private static CommentState getOrCreateState(TextView button) {
         Object tag = button.getTag(R_ID_STATE());
         if (tag instanceof CommentState state) {
@@ -339,24 +371,15 @@ public final class TranslateCommentsPatch {
             return;
         }
 
-        // Toggle back to the original comment immediately if already translated.
         if (state.showingTranslation && state.originalLayout != null) {
             RenderNextElementsPatch.setTextLayout(state.unit, state.originalLayout);
             state.textViewHost.invalidate();
             state.showingTranslation = false;
             button.setText(str("morphe_translate_comments_button"));
-            if (button.getParent() instanceof ViewGroup parent) {
-                button.measure(
-                        View.MeasureSpec.makeMeasureSpec(parent.getWidth(), View.MeasureSpec.AT_MOST),
-                        View.MeasureSpec.makeMeasureSpec(parent.getHeight(), View.MeasureSpec.AT_MOST));
-                int right = button.getRight();
-                int top = button.getTop();
-                button.layout(Math.max(0, right - button.getMeasuredWidth()), top, right, top + button.getMeasuredHeight());
-            }
+            relayoutButtonRightAligned(button);
             return;
         }
 
-        // Reuse cached translation if already fetched for this comment.
         if (state.translatedLayout != null) {
             RenderNextElementsPatch.setTextLayout(state.unit, state.translatedLayout);
             state.textViewHost.invalidate();
@@ -388,7 +411,6 @@ public final class TranslateCommentsPatch {
                         ? state.originalLayout
                         : RenderNextElementsPatch.getTextLayout(state.unit);
                 if (baseLayout == null) {
-                    // Fallback dialog if the underlying layout is unavailable.
                     button.setText(str("morphe_translate_comments_button"));
                     relayoutButtonRightAligned(button);
                     showResultDialog(button.getContext(), translated.trim(), original, Settings.COPY_COMMENTS.get());
