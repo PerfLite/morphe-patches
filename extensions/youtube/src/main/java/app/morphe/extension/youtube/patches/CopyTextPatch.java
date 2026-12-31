@@ -56,8 +56,9 @@ public final class CopyTextPatch {
 
     private static final boolean COPY_VIDEO_TITLE = Settings.COPY_VIDEO_TITLE.get();
     private static final boolean COPY_COMMENTS = Settings.COPY_COMMENTS.get();
+    private static final boolean TRANSLATE_COMMENTS = TranslateCommentsPatch.isEnabled();
     private static final boolean SELECT_TEXT = Settings.COPY_SELECT_TEXT.get();
-    private static final boolean ENABLED = COPY_VIDEO_TITLE || COPY_COMMENTS || SELECT_TEXT;
+    private static final boolean ENABLED = COPY_VIDEO_TITLE || COPY_COMMENTS || TRANSLATE_COMMENTS || SELECT_TEXT;
 
     /**
      * Element of the description panel, which is a list of segments: texts, and attachments
@@ -173,11 +174,17 @@ public final class CopyTextPatch {
      * If the touched text is shown to select a part of it, instead of copying all of it.
      */
     private static boolean touchedTextSelectable;
+    private static boolean touchedIsComment;
 
     private static final View.OnLongClickListener LONG_CLICK_LISTENER = view -> {
         String text = touchedText;
         if (text.isEmpty()) {
             return false;
+        }
+
+        if (touchedIsComment && TRANSLATE_COMMENTS) {
+            TranslateCommentsPatch.translateAndShow(view.getContext(), text, COPY_COMMENTS);
+            return true;
         }
 
         if (touchedTextSelectable) {
@@ -209,7 +216,7 @@ public final class CopyTextPatch {
                 synchronized (selectableTexts) {
                     selectableTexts.put(key, trimmed);
                 }
-            } else if (COPY_COMMENTS && isCommentText(contextInterface)) {
+            } else if ((COPY_COMMENTS || TRANSLATE_COMMENTS) && isCommentText(contextInterface)) {
                 synchronized (commentTexts) {
                     commentTexts.put(trimmed, Boolean.TRUE);
                 }
@@ -592,7 +599,7 @@ public final class CopyTextPatch {
             case COMMENT -> {
                 // The comment text is not in the element. It is drawn by a child view of the column
                 // with the header row, the comment text and the buttons, which is the first node of the comment.
-                if (COPY_COMMENTS && host.getParent() instanceof View comment
+                if ((COPY_COMMENTS || TRANSLATE_COMMENTS) && host.getParent() instanceof View comment
                         && comment.getParent() == RenderNextElementsPatch.getRootView(host)) {
                     synchronized (commentTexts) {
                         for (CharSequence text : childTexts) {
@@ -738,14 +745,14 @@ public final class CopyTextPatch {
                     return true;
                 }
             }
-            if (COPY_COMMENTS && comments) {
+            if ((COPY_COMMENTS || TRANSLATE_COMMENTS) && comments) {
                 // The full comment of the text, which can be a collapsed comment.
                 String comment;
                 synchronized (commentTexts) {
                     comment = findShownText(itemText, commentTexts.keySet());
                 }
                 if (comment != null) {
-                    setTouchedText(comment, "morphe_copy_comments_success", false);
+                    setTouchedText(comment, "morphe_copy_comments_success", false, true);
                     return true;
                 }
             }
@@ -769,9 +776,14 @@ public final class CopyTextPatch {
     }
 
     private static void setTouchedText(String text, String toastKey, boolean selectable) {
+        setTouchedText(text, toastKey, selectable, false);
+    }
+
+    private static void setTouchedText(String text, String toastKey, boolean selectable, boolean isComment) {
         touchedText = text;
         touchedToastKey = toastKey;
         touchedTextSelectable = selectable;
+        touchedIsComment = isComment;
     }
 
     /**

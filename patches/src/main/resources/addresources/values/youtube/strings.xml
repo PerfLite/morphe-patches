@@ -3193,4 +3193,14 @@ Tap here to open OpenRouter.ai"</string>
     <string name="morphe_youtube_builtin_search_history_title">Search history</string>
     <string name="morphe_youtube_builtin_search_history_path">Settings > History &amp; privacy > Pause / Clear search history</string>
     <string name="morphe_youtube_builtin_search_history_does">Pauses or clears your search history</string>
+    <string name="morphe_translate_comments_title">Translate comments</string>
+    <string name="morphe_translate_comments_summary">Tap and hold a comment to translate it into the selected language</string>
+    <string name="morphe_translate_comments_loading">Translating…</string>
+    <string name="morphe_translate_comments_error">Could not translate comment</string>
+    <string name="morphe_translate_comments_dialog_title">Comment translation</string>
+    <string name="morphe_translate_comments_copy_translation">Copy translation</string>
+    <string name="morphe_translate_comments_copy_original">Copy original</string>
+    <string name="morphe_translate_comments_copied">Translation copied</string>
+    <string name="morphe_blur_navigation_bar_title">Blur navigation bar</string>
+    <string name="morphe_blur_navigation_bar_summary">Full-width progressive vertical blur and gradient fade (disable Glass navigation bar to use)</string>
 </resources>

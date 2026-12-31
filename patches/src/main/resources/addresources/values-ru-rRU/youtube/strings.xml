@@ -2984,4 +2984,14 @@ AVC (H.264)
   <string name="morphe_youtube_builtin_search_history_title">История поиска</string>
   <string name="morphe_youtube_builtin_search_history_path">Настройки &gt; История и конфиденциальность &gt; Приостановить / Очистить историю поиска</string>
   <string name="morphe_youtube_builtin_search_history_does">Приостанавливает или очищает историю поиска</string>
+  <string name="morphe_translate_comments_title">Переводить комментарии</string>
+  <string name="morphe_translate_comments_summary">Удерживайте комментарий, чтобы перевести его на выбранный язык</string>
+  <string name="morphe_translate_comments_loading">Перевод…</string>
+  <string name="morphe_translate_comments_error">Не удалось перевести комментарий</string>
+  <string name="morphe_translate_comments_dialog_title">Перевод комментария</string>
+  <string name="morphe_translate_comments_copy_translation">Копировать перевод</string>
+  <string name="morphe_translate_comments_copy_original">Копировать оригинал</string>
+  <string name="morphe_translate_comments_copied">Перевод скопирован</string>
+  <string name="morphe_blur_navigation_bar_title">Размытие нижней панели</string>
+  <string name="morphe_blur_navigation_bar_summary">Полноширинный плавный вертикальный блюр и градиент (выключите «Стеклянную панель» для работы)</string>
 </resources>
