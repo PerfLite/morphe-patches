@@ -2988,6 +2988,7 @@ AVC (H.264)
   <string name="morphe_translate_comments_summary">Добавляет кнопку «Перевести» прямо под комментариями (перевод на месте)</string>
   <string name="morphe_translate_comments_button">Перевести</string>
   <string name="morphe_translate_comments_show_original">Показать оригинал</string>
+  <string name="morphe_translate_comments_full_text">Полный текст</string>
   <string name="morphe_translate_comments_loading">Перевод…</string>
   <string name="morphe_translate_comments_error">Не удалось перевести комментарий</string>
   <string name="morphe_translate_comments_dialog_title">Перевод комментария</string>

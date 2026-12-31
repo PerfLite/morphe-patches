@@ -3197,6 +3197,7 @@ Tap here to open OpenRouter.ai"</string>
     <string name="morphe_translate_comments_summary">Adds an inline Translate button under comments (replaces text in place)</string>
     <string name="morphe_translate_comments_button">Translate</string>
     <string name="morphe_translate_comments_show_original">Show original</string>
+    <string name="morphe_translate_comments_full_text">Full text</string>
     <string name="morphe_translate_comments_loading">Translating…</string>
     <string name="morphe_translate_comments_error">Could not translate comment</string>
     <string name="morphe_translate_comments_dialog_title">Comment translation</string>

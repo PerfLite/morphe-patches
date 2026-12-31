@@ -117,6 +117,7 @@ public final class TranslateCommentsPatch {
         CharSequence translatedSpanned;
         boolean loading;
         boolean showingTranslation;
+        boolean truncated;
         @Nullable
         Layout originalLayout;
         @Nullable
@@ -131,6 +132,7 @@ public final class TranslateCommentsPatch {
         String currentLabel = "";
         int measuredW;
         int measuredH;
+        int extraRightOffsetPx;
 
         ButtonBinding(ViewGroup anchor, TextView button, TextDrawableInterface drawable, String originalText) {
             this.anchorRef = new WeakReference<>(anchor);
@@ -337,6 +339,8 @@ public final class TranslateCommentsPatch {
 
             boolean dark = Utils.isDarkModeEnabled();
             int textColor = dark ? Color.parseColor("#AAAAAA") : Color.parseColor("#606060");
+            float density = recycler.getResources().getDisplayMetrics().density;
+            int actionGapPx = Math.round(4 * density);
 
             activeBindings.clear();
             int used = 0;
@@ -372,6 +376,31 @@ public final class TranslateCommentsPatch {
                 binding.measuredW = button.getMeasuredWidth();
                 binding.measuredH = button.getMeasuredHeight();
                 activeBindings.add(binding);
+
+                // Only show a secondary "Full text" action if auto-fit could not fit the whole translation.
+                if (state.showingTranslation && state.truncated && state.translatedText != null) {
+                    TextView fullBtn = getOrCreatePooledButton(overlay, used++);
+                    String fullLabel = str("morphe_translate_comments_full_text");
+                    ButtonBinding fullBinding = new ButtonBinding(vc.anchor, fullBtn, vc.drawable, vc.text);
+                    if (!fullLabel.contentEquals(fullBtn.getText())) {
+                        fullBtn.setText(fullLabel);
+                    }
+                    fullBinding.currentLabel = fullLabel;
+                    fullBtn.setTextColor(textColor);
+                    final String fullTranslated = state.translatedText;
+                    fullBtn.setOnClickListener(v -> showResultDialog(
+                            fullBtn.getContext(), fullTranslated, targetOriginal, Settings.COPY_COMMENTS.get()));
+                    if (fullBtn.getVisibility() != View.VISIBLE) {
+                        fullBtn.setVisibility(View.VISIBLE);
+                    }
+                    fullBtn.measure(
+                            View.MeasureSpec.makeMeasureSpec(overlayW, View.MeasureSpec.AT_MOST),
+                            View.MeasureSpec.makeMeasureSpec(overlayH, View.MeasureSpec.AT_MOST));
+                    fullBinding.measuredW = fullBtn.getMeasuredWidth();
+                    fullBinding.measuredH = fullBtn.getMeasuredHeight();
+                    fullBinding.extraRightOffsetPx = binding.measuredW + actionGapPx;
+                    activeBindings.add(fullBinding);
+                }
             }
 
             hideUnusedButtons(used);
@@ -425,7 +454,8 @@ public final class TranslateCommentsPatch {
 
                 int bw = binding.measuredW > 0 ? binding.measuredW : binding.button.getWidth();
                 int bh = binding.measuredH > 0 ? binding.measuredH : binding.button.getHeight();
-                float left = Math.max(0, Math.min(overlayW - bw, tmpRect.right - bw - marginRight));
+                float left = Math.max(0, Math.min(overlayW - bw,
+                        tmpRect.right - bw - marginRight - binding.extraRightOffsetPx));
                 float top = tmpRect.bottom - bh - marginBottom;
 
                 if (top + bh <= 0 || top >= overlayH) {
@@ -958,46 +988,94 @@ public final class TranslateCommentsPatch {
                                                       Layout baseLayout,
                                                       @Nullable CharSequence originalSource,
                                                       String translated) {
-        SpannableString styledText = createTranslationText(originalSource, translated);
-        TextPaint paint = new TextPaint(baseLayout.getPaint());
-        ensureVisibleTextPaint(styledText, paint);
+        TextPaint basePaint = new TextPaint(baseLayout.getPaint());
+        SpannableString styledText = createTranslationText(originalSource, translated, basePaint);
+        ensureVisibleTextPaint(styledText, basePaint);
 
-        Layout translatedLayout = StaticLayout.Builder.obtain(
-                        styledText, 0, styledText.length(),
-                        paint, Math.max(1, baseLayout.getWidth()))
-                .setAlignment(baseLayout.getAlignment())
-                .setLineSpacing(baseLayout.getSpacingAdd(), baseLayout.getSpacingMultiplier())
-                .setIncludePad(baseLayout.getTopPadding() != 0 || baseLayout.getBottomPadding() != 0)
-                .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
-                .setMaxLines(Math.max(1, baseLayout.getLineCount()))
-                .setEllipsize(TextUtils.TruncateAt.END)
-                .build();
+        int width = Math.max(1, baseLayout.getWidth());
+        int origLines = Math.max(1, baseLayout.getLineCount());
+        int origHeight = Math.max(1, baseLayout.getHeight());
+        float density = Utils.getContext().getResources().getDisplayMetrics().density;
+        int maxHeight = origHeight + Math.round(4 * density);
+        float baseTextSize = basePaint.getTextSize() > 1f ? basePaint.getTextSize() : 14f * density;
+        float spacingAdd = baseLayout.getSpacingAdd();
+        float spacingMult = baseLayout.getSpacingMultiplier();
+        boolean includePad = baseLayout.getTopPadding() != 0 || baseLayout.getBottomPadding() != 0;
+        Layout.Alignment alignment = baseLayout.getAlignment();
+
+        // Try full size first with no truncation, then gently auto-fit font size so the full
+        // translation fits inside the comment bounds without ellipsis or overlapping the toolbar.
+        float[] scales = { 1.0f, 0.94f, 0.88f, 0.82f, 0.76f, 0.72f, 0.68f };
+        Layout chosenLayout = null;
+        float chosenScale = 1.0f;
+        boolean truncated = false;
+
+        for (float scale : scales) {
+            TextPaint candidatePaint = scale == 1.0f ? basePaint : new TextPaint(basePaint);
+            if (scale != 1.0f) {
+                candidatePaint.setTextSize(baseTextSize * scale);
+            }
+            Layout candidate = StaticLayout.Builder.obtain(styledText, 0, styledText.length(), candidatePaint, width)
+                    .setAlignment(alignment)
+                    .setLineSpacing(spacingAdd * scale, spacingMult)
+                    .setIncludePad(includePad)
+                    .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
+                    .build();
+            chosenLayout = candidate;
+            chosenScale = scale;
+            if ((scale == 1.0f && candidate.getLineCount() <= origLines)
+                    || candidate.getHeight() <= maxHeight) {
+                break;
+            }
+        }
+
+        if (chosenLayout != null && chosenLayout.getHeight() > maxHeight) {
+            int fitLines = Math.max(1, chosenLayout.getLineCount());
+            while (fitLines > 1 && chosenLayout.getLineBottom(fitLines - 1) > maxHeight) {
+                fitLines--;
+            }
+            TextPaint minPaint = new TextPaint(basePaint);
+            minPaint.setTextSize(baseTextSize * chosenScale);
+            chosenLayout = StaticLayout.Builder.obtain(styledText, 0, styledText.length(), minPaint, width)
+                    .setAlignment(alignment)
+                    .setLineSpacing(spacingAdd * chosenScale, spacingMult)
+                    .setIncludePad(includePad)
+                    .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
+                    .setMaxLines(fitLines)
+                    .setEllipsize(TextUtils.TruncateAt.END)
+                    .build();
+            truncated = true;
+        }
 
         state.translatedText = translated;
         state.translatedSpanned = styledText;
-        state.translatedLayout = translatedLayout;
+        state.translatedLayout = chosenLayout;
+        state.truncated = truncated;
 
-        drawable.patch_setLayout(translatedLayout);
+        drawable.patch_setLayout(chosenLayout);
         drawable.patch_setText(styledText);
         if (drawable instanceof Drawable d) d.invalidateSelf();
 
         final boolean hasSpans = styledText.getSpans(0, styledText.length(), CharacterStyle.class).length > 0;
-        final int paintColor = paint.getColor();
-        final int width = baseLayout.getWidth();
-        final int lines = baseLayout.getLineCount();
+        final int paintColor = basePaint.getColor();
+        final float finalScale = chosenScale;
+        final boolean finalTruncated = truncated;
         Logger.printDebug(() -> "TranslateComments applied: len=" + translated.length()
                 + " origSpanned=" + (originalSource instanceof Spanned)
                 + " copiedSpans=" + hasSpans
                 + " paintColor=#" + Integer.toHexString(paintColor)
-                + " w=" + width + " lines=" + lines);
+                + " w=" + width + " origLines=" + origLines
+                + " scale=" + finalScale + " truncated=" + finalTruncated);
     }
 
     /**
-     * Copies color, size, and style spans from the original Litho text onto the translation,
-     * because YouTube attaches text color and font size as spans instead of on TextPaint.
-     * Links and inline images are omitted since their indices no longer match.
+     * Copies non-metric style spans (such as color) onto the translation and applies metric
+     * spans (size, typeface, weight) directly to targetPaint so auto-fit scaling can adjust
+     * font size cleanly without AbsoluteSizeSpan overriding it.
      */
-    private static SpannableString createTranslationText(@Nullable CharSequence original, String translation) {
+    private static SpannableString createTranslationText(@Nullable CharSequence original,
+                                                         String translation,
+                                                         TextPaint targetPaint) {
         SpannableString text = new SpannableString(translation);
         if (!(original instanceof Spanned spanned) || translation.isEmpty()) {
             return text;
@@ -1010,9 +1088,13 @@ public final class TranslateCommentsPatch {
             if (isLinkOrImage(span) || spanned.getSpanStart(span) > 0 || spanned.getSpanEnd(span) < length) {
                 continue;
             }
-            text.setSpan(span, 0, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
-            hasColor |= span instanceof ForegroundColorSpan;
-            hasSize |= span instanceof MetricAffectingSpan;
+            if (span instanceof MetricAffectingSpan metricSpan) {
+                metricSpan.updateMeasureState(targetPaint);
+                hasSize = true;
+            } else {
+                text.setSpan(span, 0, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+                hasColor |= span instanceof ForegroundColorSpan;
+            }
         }
         if (!hasColor || !hasSize) {
             for (int i = 0; i < length; i++) {
@@ -1020,14 +1102,15 @@ public final class TranslateCommentsPatch {
                     continue;
                 }
                 for (CharacterStyle span : spanned.getSpans(i, i + 1, CharacterStyle.class)) {
-                    if (isLinkOrImage(span) || text.getSpanStart(span) >= 0) {
+                    if (isLinkOrImage(span)) {
                         continue;
                     }
-                    if ((!hasColor && span instanceof ForegroundColorSpan)
-                            || (!hasSize && span instanceof MetricAffectingSpan)) {
+                    if (!hasColor && span instanceof ForegroundColorSpan) {
                         text.setSpan(span, 0, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
-                        hasColor |= span instanceof ForegroundColorSpan;
-                        hasSize |= span instanceof MetricAffectingSpan;
+                        hasColor = true;
+                    } else if (!hasSize && span instanceof MetricAffectingSpan metricSpan) {
+                        metricSpan.updateMeasureState(targetPaint);
+                        hasSize = true;
                     }
                 }
                 if (hasColor && hasSize) {
