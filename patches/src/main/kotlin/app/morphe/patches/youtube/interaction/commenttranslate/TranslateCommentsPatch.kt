@@ -10,7 +10,10 @@ package app.morphe.patches.youtube.interaction.commenttranslate
 import app.morphe.patcher.patch.patch
 import app.morphe.patches.all.misc.resources.addResourcesPatch
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
+import app.morphe.patches.shared.misc.textcomponent.hookLithoSpannableString
+import app.morphe.patches.shared.misc.textcomponent.lithoSpannableStringPatch
 import app.morphe.patches.youtube.interaction.copytext.copyTextPatch
+import app.morphe.patches.youtube.interaction.posttranslate.postTranslatePatch
 import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
 import app.morphe.patches.youtube.misc.settings.PreferenceScreen
 import app.morphe.patches.youtube.misc.settings.settingsPatch
@@ -24,13 +27,15 @@ private const val EXTENSION_CLASS =
 @Suppress("unused")
 val translateCommentsPatch = patch(
     name = "Translate comments",
-    description = "Adds an option to translate any comment into the selected language by tapping and holding it."
+    description = "Adds an inline Translate button under comments to translate them in place."
 ) {
     dependsOn(
         sharedExtensionPatch,
         settingsPatch,
         addResourcesPatch,
         copyTextPatch,
+        postTranslatePatch,
+        lithoSpannableStringPatch,
         translationProviderSettingsPatch
     )
 
@@ -38,6 +43,7 @@ val translateCommentsPatch = patch(
 
     execute {
         setExtensionIsPatchIncluded(EXTENSION_CLASS)
+        hookLithoSpannableString(EXTENSION_CLASS)
 
         PreferenceScreen.COMMENTS.addPreferences(
             SwitchPreference("morphe_translate_comments", summary = true)
