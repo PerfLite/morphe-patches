@@ -2985,7 +2985,9 @@ AVC (H.264)
   <string name="morphe_youtube_builtin_search_history_path">Настройки &gt; История и конфиденциальность &gt; Приостановить / Очистить историю поиска</string>
   <string name="morphe_youtube_builtin_search_history_does">Приостанавливает или очищает историю поиска</string>
   <string name="morphe_translate_comments_title">Переводить комментарии</string>
-  <string name="morphe_translate_comments_summary">Удерживайте комментарий, чтобы перевести его на выбранный язык</string>
+  <string name="morphe_translate_comments_summary">Добавляет кнопку «Перевести» прямо под комментариями (перевод на месте)</string>
+  <string name="morphe_translate_comments_button">Перевести</string>
+  <string name="morphe_translate_comments_show_original">Показать оригинал</string>
   <string name="morphe_translate_comments_loading">Перевод…</string>
   <string name="morphe_translate_comments_error">Не удалось перевести комментарий</string>
   <string name="morphe_translate_comments_dialog_title">Перевод комментария</string>

@@ -3194,7 +3194,9 @@ Tap here to open OpenRouter.ai"</string>
     <string name="morphe_youtube_builtin_search_history_path">Settings > History &amp; privacy > Pause / Clear search history</string>
     <string name="morphe_youtube_builtin_search_history_does">Pauses or clears your search history</string>
     <string name="morphe_translate_comments_title">Translate comments</string>
-    <string name="morphe_translate_comments_summary">Tap and hold a comment to translate it into the selected language</string>
+    <string name="morphe_translate_comments_summary">Adds an inline Translate button under comments (replaces text in place)</string>
+    <string name="morphe_translate_comments_button">Translate</string>
+    <string name="morphe_translate_comments_show_original">Show original</string>
     <string name="morphe_translate_comments_loading">Translating…</string>
     <string name="morphe_translate_comments_error">Could not translate comment</string>
     <string name="morphe_translate_comments_dialog_title">Comment translation</string>

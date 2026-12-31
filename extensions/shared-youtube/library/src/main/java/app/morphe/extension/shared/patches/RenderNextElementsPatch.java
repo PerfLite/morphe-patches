@@ -33,7 +33,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Consumer;
 
 import app.morphe.extension.shared.Logger;
@@ -310,6 +312,17 @@ public final class RenderNextElementsPatch {
      */
     private static final Map<View, WeakReference<Object>> rootViewProcessors =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, WeakReference<View>> processorRootViews =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final List<Consumer<View>> rootViewAttachedListeners =
+            new CopyOnWriteArrayList<>();
+
+    /** Registers a callback invoked on the main thread when a RenderNext root view attaches. */
+    public static void addOnRootViewAttachedListener(Consumer<View> listener) {
+        if (listener != null) {
+            rootViewAttachedListeners.add(listener);
+        }
+    }
 
     /**
      * Layouts of the placeholders drawn by RenderNext text paint units -> layout of the text
@@ -347,6 +360,7 @@ public final class RenderNextElementsPatch {
      */
     public static void setProcessorRootView(Object processor, View rootView) {
         rootViewProcessors.put(rootView, new WeakReference<>(processor));
+        processorRootViews.put(processor, new WeakReference<>(rootView));
     }
 
     /**
@@ -361,6 +375,15 @@ public final class RenderNextElementsPatch {
         try {
             if (processor instanceof NodeTreeProcessorInterface tree) {
                 tree.patch_resumeAnimation();
+            }
+            if (!rootViewAttachedListeners.isEmpty()) {
+                WeakReference<View> viewRef = processorRootViews.get(processor);
+                View rootView = viewRef == null ? null : viewRef.get();
+                if (rootView != null) {
+                    for (Consumer<View> listener : rootViewAttachedListeners) {
+                        listener.accept(rootView);
+                    }
+                }
             }
         } catch (Exception ex) {
             Logger.printException(() -> "onProcessorAttached failure", ex);

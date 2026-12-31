@@ -182,8 +182,8 @@ public final class CopyTextPatch {
             return false;
         }
 
-        if (touchedIsComment && TRANSLATE_COMMENTS) {
-            TranslateCommentsPatch.translateAndShow(view.getContext(), text, COPY_COMMENTS);
+        if (touchedIsComment && TRANSLATE_COMMENTS && !COPY_COMMENTS) {
+            TranslateCommentsPatch.translateAndShow(view.getContext(), text, false);
             return true;
         }
 

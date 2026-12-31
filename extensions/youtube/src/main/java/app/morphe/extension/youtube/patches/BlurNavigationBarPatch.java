@@ -15,7 +15,10 @@ import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
+import android.graphics.RecordingCanvas;
 import android.graphics.Rect;
+import android.graphics.RenderEffect;
+import android.graphics.RenderNode;
 import android.graphics.Shader;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -38,22 +41,24 @@ import app.morphe.extension.shared.ui.glass.GlassBackdrop;
 import app.morphe.extension.youtube.settings.Settings;
 
 /**
- * Draws a full-width bottom navigation bar with a progressive vertical GPU blur
- * matching the PerfHub HazeProgressive style (blur radius 24dp fading from 0 to 1
- * top-to-bottom, subtle tint, and a vertical transparency gradient overlay).
- * Falls back to a smooth translucent vertical gradient on Android 11 and older.
+ * Draws a full-width bottom navigation bar with a neutral progressive vertical GPU blur
+ * matching PerfHub's HazeProgressive style (24dp Gaussian blur fading from 0 to 1
+ * top-to-bottom, subtle tint, and vertical gradient overlay — without color saturation
+ * or brightness shifts). Falls back to a smooth gradient on Android 11 and older.
  */
 @SuppressWarnings("unused")
 public final class BlurNavigationBarPatch {
 
     private static final float BLUR_RADIUS_DP = 24f;
-    private static final int DARK_BG_COLOR = Color.parseColor("#0F0F0F");
+    // Exact PerfHub theme colors (Theme.kt).
+    private static final int DARK_BG_COLOR = Color.parseColor("#0D1117");
     private static final int LIGHT_BG_COLOR = Color.WHITE;
     private static final float DARK_TINT_ALPHA = 0.12f;
     private static final float LIGHT_TINT_ALPHA = 0.18f;
     private static final float DARK_GRADIENT_ALPHA = 0.55f;
     private static final float LIGHT_GRADIENT_ALPHA = 0.60f;
     private static final float FALLBACK_GRADIENT_ALPHA = 0.85f;
+    private static final float MAX_DIVIDER_HEIGHT_DP = 2f;
 
     private static final boolean ENABLED = isPatchIncluded()
             && Settings.BLUR_NAVIGATION_BAR.get()
@@ -63,6 +68,8 @@ public final class BlurNavigationBarPatch {
     private static WeakReference<View> attachedBarRef = new WeakReference<>(null);
     @Nullable
     private static ViewTreeObserver.OnPreDrawListener preDrawListener;
+    @Nullable
+    private static PerfHubBlurDrawable currentDrawable;
 
     private BlurNavigationBarPatch() {
     }
@@ -90,36 +97,22 @@ public final class BlurNavigationBarPatch {
             }
             attachedBarRef = new WeakReference<>(container);
 
-            // Clear opaque backgrounds on direct children (e.g. PivotBar) so the blur shows through.
-            if (container instanceof ViewGroup group) {
-                for (int i = 0, count = group.getChildCount(); i < count; i++) {
-                    View child = group.getChildAt(i);
-                    if (child.getBackground() instanceof ColorDrawable) {
-                        child.setBackgroundColor(Color.TRANSPARENT);
-                    }
-                }
-                group.setOnHierarchyChangeListener(new ViewGroup.OnHierarchyChangeListener() {
-                    @Override
-                    public void onChildViewAdded(View parent, View child) {
-                        if (child.getBackground() instanceof ColorDrawable) {
-                            child.setBackgroundColor(Color.TRANSPARENT);
-                        }
-                    }
-
-                    @Override
-                    public void onChildViewRemoved(View parent, View child) {
-                    }
-                });
-            }
-
-            ProgressiveBlurDrawable drawable = new ProgressiveBlurDrawable(container);
+            final PerfHubBlurDrawable drawable = new PerfHubBlurDrawable(container);
+            currentDrawable = drawable;
             container.setBackground(drawable);
+            clearChildBackgroundsAndDividers(container);
 
             preDrawListener = () -> {
                 View target = attachedBarRef.get();
-                if (target != null && target.isShown() && target.getBackground() instanceof ProgressiveBlurDrawable) {
-                    target.invalidate();
+                if (target == null || !target.isShown()) {
+                    return true;
                 }
+                // Re-apply if YouTube replaced the background (e.g. tab/theme/config change).
+                if (target.getBackground() != currentDrawable && currentDrawable != null) {
+                    target.setBackground(currentDrawable);
+                }
+                clearChildBackgroundsAndDividers(target);
+                target.invalidate();
                 return true;
             };
             container.getViewTreeObserver().addOnPreDrawListener(preDrawListener);
@@ -140,12 +133,103 @@ public final class BlurNavigationBarPatch {
         }
     }
 
+    private static void clearChildBackgroundsAndDividers(View root) {
+        if (!(root instanceof ViewGroup group)) {
+            return;
+        }
+        float maxDividerPx = MAX_DIVIDER_HEIGHT_DP * root.getResources().getDisplayMetrics().density;
+        for (int i = 0, count = group.getChildCount(); i < count; i++) {
+            View child = group.getChildAt(i);
+            String className = child.getClass().getName();
+            if (className.endsWith("PivotBar")) {
+                if (child.getBackground() != null) {
+                    child.setBackground(null);
+                }
+            } else if (child.getHeight() > 0 && child.getHeight() <= maxDividerPx
+                    && !(child instanceof ViewGroup)) {
+                // Hide YouTube's thin top separator line above the bottom bar.
+                if (child.getVisibility() == View.VISIBLE) {
+                    child.setVisibility(View.INVISIBLE);
+                }
+            } else if (child.getBackground() instanceof ColorDrawable) {
+                child.setBackgroundColor(Color.TRANSPARENT);
+            }
+            if (child instanceof ViewGroup childGroup && className.endsWith("PivotBar")) {
+                clearChildBackgroundsAndDividers(childGroup);
+            }
+        }
+    }
+
     private static int withAlpha(int color, float alpha) {
         int a = Math.max(0, Math.min(255, Math.round(alpha * 255f)));
         return (color & 0x00FFFFFF) | (a << 24);
     }
 
-    private static final class ProgressiveBlurDrawable extends Drawable {
+    /**
+     * Neutral GPU Gaussian blur node (no saturation/brightness shift) matching PerfHub's HazeEffect.
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private static final class NeutralBlurBackdrop {
+        private static final boolean RENEW_BLUR = Build.VERSION.SDK_INT == Build.VERSION_CODES.S;
+        private static int recordingDepth;
+
+        private final RenderNode node;
+        private final float blurPx;
+        private final int[] targetLocation = new int[2];
+        private final int[] sourceLocation = new int[2];
+
+        NeutralBlurBackdrop(float blurPx) {
+            this.blurPx = blurPx;
+            this.node = new RenderNode("perfhub_neutral_blur");
+            applyRenderEffect();
+        }
+
+        private void applyRenderEffect() {
+            node.setRenderEffect(RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP));
+        }
+
+        void draw(Canvas canvas, View target, List<View> sources, int baseColor) {
+            int width = target.getWidth();
+            int height = target.getHeight();
+            if (width <= 0 || height <= 0) {
+                return;
+            }
+            if (recordingDepth > 0) {
+                if (node.hasDisplayList() && node.getWidth() == width && node.getHeight() == height) {
+                    canvas.drawRenderNode(node);
+                } else {
+                    canvas.drawColor(baseColor);
+                }
+                return;
+            }
+
+            target.getLocationInWindow(targetLocation);
+            node.setPosition(0, 0, width, height);
+            RecordingCanvas recording = node.beginRecording(width, height);
+            recording.drawColor(baseColor);
+            recordingDepth++;
+            try {
+                for (View source : sources) {
+                    source.getLocationInWindow(sourceLocation);
+                    int saveCount = recording.save();
+                    recording.translate(
+                            sourceLocation[0] - targetLocation[0],
+                            sourceLocation[1] - targetLocation[1]);
+                    GlassBackdrop.drawWithoutSurfaceViews(recording, source);
+                    recording.restoreToCount(saveCount);
+                }
+            } finally {
+                recordingDepth--;
+                node.endRecording();
+                if (RENEW_BLUR) {
+                    applyRenderEffect();
+                }
+            }
+            canvas.drawRenderNode(node);
+        }
+    }
+
+    private static final class PerfHubBlurDrawable extends Drawable {
 
         private final WeakReference<View> targetRef;
         private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -157,13 +241,13 @@ public final class BlurNavigationBarPatch {
         private int lastHeight = -1;
         private boolean lastDarkMode;
 
-        ProgressiveBlurDrawable(View target) {
+        PerfHubBlurDrawable(View target) {
             this.targetRef = new WeakReference<>(target);
             maskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 float density = target.getResources().getDisplayMetrics().density;
-                backdropObj = new GlassBackdrop("perfhub_navbar_blur", BLUR_RADIUS_DP * density);
+                backdropObj = new NeutralBlurBackdrop(BLUR_RADIUS_DP * density);
             } else {
                 backdropObj = null;
             }
@@ -182,6 +266,7 @@ public final class BlurNavigationBarPatch {
                     ? (isDark ? DARK_GRADIENT_ALPHA : LIGHT_GRADIENT_ALPHA)
                     : FALLBACK_GRADIENT_ALPHA;
 
+            // HazeProgressive.verticalGradient(startIntensity = 0f, endIntensity = 1f)
             maskPaint.setShader(new LinearGradient(
                     0f, 0f, 0f, height,
                     Color.TRANSPARENT, Color.WHITE,
@@ -216,7 +301,6 @@ public final class BlurNavigationBarPatch {
                 drawProgressiveBlurApi31(canvas, target, width, height, bg);
             }
 
-            // Overlay vertical tint and gradient matching PerfHubNavHost.kt.
             canvas.drawRect(0f, 0f, width, height, tintPaint);
             canvas.drawRect(0f, 0f, width, height, gradientPaint);
         }
@@ -228,7 +312,7 @@ public final class BlurNavigationBarPatch {
             if (sources.isEmpty()) {
                 return;
             }
-            GlassBackdrop backdrop = (GlassBackdrop) backdropObj;
+            NeutralBlurBackdrop backdrop = (NeutralBlurBackdrop) backdropObj;
             int saveCount = canvas.saveLayer(0f, 0f, width, height, null);
             try {
                 backdrop.draw(canvas, target, sources, bg);
