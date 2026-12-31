@@ -509,8 +509,7 @@ public final class TranslateCommentsPatch {
             if (trimmed.length() < MIN_COMMENT_TEXT_LENGTH) {
                 return text;
             }
-            String lower = trimmed.toLowerCase(Locale.ROOT);
-            if (isMetadataText(lower, trimmed)) {
+            if (isMetadataText(trimmed)) {
                 return text;
             }
             String targetLang = TextTranslator.resolveLanguage(Settings.TRANSLATE_LANGUAGE.get());
@@ -642,7 +641,6 @@ public final class TranslateCommentsPatch {
 
         TextDrawableInterface matchedDrawable = null;
         String matchedText = null;
-        boolean hasNativeTranslate = false;
 
         for (Object item : contents) {
             if (!(item instanceof TextDrawableInterface td)) continue;
@@ -651,12 +649,6 @@ public final class TranslateCommentsPatch {
             String t = cs.toString().replace("\uFEFF", "").trim();
             if (t.isEmpty()) continue;
 
-            String lower = t.toLowerCase(Locale.ROOT);
-            if (lower.startsWith("перевести на ") || lower.startsWith("translate to ")
-                    || lower.equals("показать оригинал") || lower.equals("see original")) {
-                hasNativeTranslate = true;
-                break;
-            }
             boolean tracked;
             synchronized (foreignCommentTexts) {
                 tracked = foreignCommentTexts.containsKey(t);
@@ -675,16 +667,13 @@ public final class TranslateCommentsPatch {
             }
         }
 
-        if (matchedDrawable == null || matchedText == null || hasNativeTranslate) {
+        if (matchedDrawable == null || matchedText == null) {
             return null;
         }
 
         ViewGroup anchor = hostGroup.getParent() instanceof ViewGroup p && p.getHeight() >= hostGroup.getHeight()
                 ? p
                 : hostGroup;
-        if (containsNativeTranslateLink(anchor)) {
-            return null;
-        }
         return new VisibleComment(anchor, matchedText, matchedDrawable);
     }
 
@@ -826,47 +815,8 @@ public final class TranslateCommentsPatch {
         buildAndApplyTranslatedLayout(drawable, state, baseLayout, source, state.translatedText);
     }
 
-    private static boolean containsNativeTranslateLink(ViewGroup card) {
-        List<View> stack = new ArrayList<>();
-        stack.add(card);
-        while (!stack.isEmpty()) {
-            View v = stack.remove(stack.size() - 1);
-            if (v instanceof ComponentHostInterface host) {
-                List<Object> contents = host.patch_getMountedContents();
-                if (contents != null) {
-                    for (Object item : contents) {
-                        if (item instanceof TextDrawableInterface td) {
-                            CharSequence cs = td.patch_getText();
-                            if (cs == null) continue;
-                            String lower = cs.toString().trim().toLowerCase(Locale.ROOT);
-                            if (lower.startsWith("перевести на ") || lower.startsWith("translate to ")
-                                    || lower.equals("показать оригинал") || lower.equals("see original")) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (v instanceof ViewGroup g) {
-                for (int i = 0, count = g.getChildCount(); i < count; i++) {
-                    stack.add(g.getChildAt(i));
-                }
-            }
-        }
-        return false;
-    }
-
-    private static boolean isMetadataText(String lower, String text) {
+    private static boolean isMetadataText(String text) {
         if (text.startsWith("@")) return true;
-        if (lower.equals("ответить") || lower.equals("reply")
-                || lower.equals("читать дальше") || lower.equals("read more")
-                || lower.equals("свернуть") || lower.equals("show less")
-                || lower.startsWith("перевести на ") || lower.startsWith("translate to ")
-                || lower.equals("показать оригинал") || lower.equals("see original")
-                || lower.endsWith(" ответ") || lower.endsWith(" ответа") || lower.endsWith(" ответов")
-                || lower.endsWith(" reply") || lower.endsWith(" replies")) {
-            return true;
-        }
         boolean hasLetter = false;
         for (int i = 0; i < text.length(); i++) {
             if (Character.isLetter(text.charAt(i))) {
@@ -877,23 +827,74 @@ public final class TranslateCommentsPatch {
         return !hasLetter;
     }
 
+    /**
+     * Returns true when text is predominantly written in the target language's non-Latin Unicode
+     * script, so comments already in the user's language don't get a Translate button.
+     * Latin-script target languages return false because script alone cannot distinguish them.
+     */
     private static boolean isLikelyInTargetScript(String targetLang, String text) {
+        Character.UnicodeScript primaryScript = targetScriptForLanguage(targetLang);
+        if (primaryScript == null) {
+            return false;
+        }
         String base = targetLang.split("-")[0].toLowerCase(Locale.ROOT);
-        boolean isCyrillicTarget = "ru".equals(base) || "uk".equals(base) || "be".equals(base)
-                || "kk".equals(base) || "bg".equals(base) || "sr".equals(base) || "mk".equals(base);
-        if (!isCyrillicTarget) return false;
+        boolean isJapanese = "ja".equals(base);
+        boolean hasKana = false;
 
-        int cyrillic = 0;
-        int latin = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (Character.UnicodeBlock.of(c) == Character.UnicodeBlock.CYRILLIC) {
-                cyrillic++;
-            } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-                latin++;
+        int matching = 0;
+        int otherLetters = 0;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            if (!Character.isLetter(cp)) {
+                continue;
+            }
+            Character.UnicodeScript script = Character.UnicodeScript.of(cp);
+            if (isJapanese && (script == Character.UnicodeScript.HIRAGANA
+                    || script == Character.UnicodeScript.KATAKANA)) {
+                hasKana = true;
+                matching++;
+            } else if (script == primaryScript) {
+                matching++;
+            } else if (script != Character.UnicodeScript.COMMON && script != Character.UnicodeScript.INHERITED) {
+                otherLetters++;
             }
         }
-        return cyrillic > 0 && cyrillic >= latin;
+        if (isJapanese && !hasKana) {
+            return false;
+        }
+        return matching > 0 && matching >= otherLetters;
+    }
+
+    @Nullable
+    private static Character.UnicodeScript targetScriptForLanguage(String targetLang) {
+        String base = targetLang.split("-")[0].toLowerCase(Locale.ROOT);
+        return switch (base) {
+            case "ru", "uk", "be", "kk", "ky", "mk", "bg", "sr", "tg", "mn" -> Character.UnicodeScript.CYRILLIC;
+            case "ar", "fa", "ur", "ps", "ckb", "sd" -> Character.UnicodeScript.ARABIC;
+            case "he", "iw", "yi" -> Character.UnicodeScript.HEBREW;
+            case "el" -> Character.UnicodeScript.GREEK;
+            case "ka" -> Character.UnicodeScript.GEORGIAN;
+            case "hy" -> Character.UnicodeScript.ARMENIAN;
+            case "th" -> Character.UnicodeScript.THAI;
+            case "lo" -> Character.UnicodeScript.LAO;
+            case "km" -> Character.UnicodeScript.KHMER;
+            case "my" -> Character.UnicodeScript.MYANMAR;
+            case "hi", "mr", "ne", "sa" -> Character.UnicodeScript.DEVANAGARI;
+            case "bn", "as" -> Character.UnicodeScript.BENGALI;
+            case "pa" -> Character.UnicodeScript.GURMUKHI;
+            case "gu" -> Character.UnicodeScript.GUJARATI;
+            case "or" -> Character.UnicodeScript.ORIYA;
+            case "ta" -> Character.UnicodeScript.TAMIL;
+            case "te" -> Character.UnicodeScript.TELUGU;
+            case "kn" -> Character.UnicodeScript.KANNADA;
+            case "ml" -> Character.UnicodeScript.MALAYALAM;
+            case "si" -> Character.UnicodeScript.SINHALA;
+            case "am", "ti" -> Character.UnicodeScript.ETHIOPIC;
+            case "ko" -> Character.UnicodeScript.HANGUL;
+            case "zh", "ja" -> Character.UnicodeScript.HAN;
+            default -> null;
+        };
     }
 
     private static void onButtonClicked(OverlayController controller, TextView button,
