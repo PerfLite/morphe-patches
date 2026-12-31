@@ -26,7 +26,7 @@
 
 | File / Файл | Description / Описание | Link / Ссылка |
 |---|---|---|
-| `patches-2.8.2.mpp` | Morphe patches bundle for YouTube · Набор патчей Morphe для YouTube | [Download](https://github.com/PerfLite/morphe-patches/releases/latest/download/patches-2.8.2.mpp) |
+| `patches-2.8.3.mpp` | Morphe patches bundle for YouTube · Набор патчей Morphe для YouTube | [Download](https://github.com/PerfLite/morphe-patches/releases/latest/download/patches-2.8.3.mpp) |
 
 > Older versions and changelogs: [Releases](https://github.com/PerfLite/morphe-patches/releases) ·
 > Старые версии и список изменений: [Релизы](https://github.com/PerfLite/morphe-patches/releases)
@@ -54,7 +54,7 @@ https://github.com/PerfLite/morphe-patches
 ```
 
 Or install manually:
-1. Download `patches-2.8.2.mpp` from [Releases](https://github.com/PerfLite/morphe-patches/releases/latest).
+1. Download `patches-2.8.3.mpp` from [Releases](https://github.com/PerfLite/morphe-patches/releases/latest).
 2. Import the bundle into Morphe Manager.
 3. Select supported YouTube APK (e.g., 21.30.216) and patch.
 
@@ -93,7 +93,7 @@ https://github.com/PerfLite/morphe-patches
 ```
 
 Или вручную:
-1. Скачайте `patches-2.8.2.mpp` со страницы [Релизы](https://github.com/PerfLite/morphe-patches/releases/latest).
+1. Скачайте `patches-2.8.3.mpp` со страницы [Релизы](https://github.com/PerfLite/morphe-patches/releases/latest).
 2. Импортируйте файл бандла в Morphe Manager.
 3. Выберите поддерживаемый APK YouTube (например, 21.30.216) и запустите патчинг.
 
@@ -114,9 +114,9 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 ## 🩹 Patches list
 
 <!-- PATCHES_START -->
-> **[v2.8.2](https://github.com/PerfLite/morphe-patches/releases/tag/v2.8.2)**&nbsp;&nbsp;•&nbsp;&nbsp;`main`&nbsp;&nbsp;•&nbsp;&nbsp;150 patches total
+> **[v2.8.3](https://github.com/PerfLite/morphe-patches/releases/tag/v2.8.3)**&nbsp;&nbsp;•&nbsp;&nbsp;`main`&nbsp;&nbsp;•&nbsp;&nbsp;154 patches total
 <details>
-<summary>📦 YouTube&nbsp;&nbsp;•&nbsp;&nbsp;145 patches</summary>
+<summary>📦 YouTube&nbsp;&nbsp;•&nbsp;&nbsp;149 patches</summary>
 <br>
 
 **🎯 Supported versions:**
@@ -133,6 +133,7 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 | [App refresh rate](#app-refresh-rate) | Adds an option to change the app refresh rate. |  |
 | [Ask flyout menu](#ask-flyout-menu) | Adds a video menu entry that opens Ask for the video and summarizes the video. This patch works with YouTube 21.16.256 and newer. |  |
 | [Autoplay control](#autoplay-control) | Adds a player button and a rule for the next video: playlists and queues go on, a Mix stops after a number of videos, a suggested video never plays. |  |
+| [Blur navigation bar](#blur-navigation-bar) | Draws the bottom navigation bar with a full-width progressive vertical blur and gradient fade (Android 12+). |  |
 | [Bypass image region restrictions](#bypass-image-region-restrictions) | Adds an option to use a different host for user avatar and channel images and can fix missing images that are blocked in some countries. |  |
 | [Bypass link redirects](#bypass-link-redirects) | Adds an option to bypass redirects and open the original link directly. |  |
 | [Captions](#captions) | Adds options to disable captions from being automatically enabled, select a preferred and a secondary caption language, add more auto-translate languages, show captions in stable blocks and in picture-in-picture, and copy or search the transcript. Stable blocks and bilingual captions work with YouTube 21.15 and newer, on Android 10 and newer. |  |
@@ -187,7 +188,6 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 | [Glass menus](#glass-menus) | Adds an option to show the menus as frosted glass, with the content behind the menu blurred. This patch works on Android 12 and newer. |  |
 | [Glass player control buttons](#glass-player-control-buttons) | Adds an option to draw the background of the player control buttons, of the video time, of the fullscreen quick actions, of the SponsorBlock skip buttons and of the swipe controls overlay as frosted glass. |  |
 | [Glass thumbnail badges](#glass-thumbnail-badges) | Adds an option to draw the badges on the thumbnails of feed videos as frosted glass. |  |
-| [GmsCore support](#gmscore-support) | Allows the app to work without root by using a different package name when patched using a GmsCore instead of Google Play Services. |  |
 | [Hide Shorts components](#hide-shorts-components) | Adds options to hide components related to Shorts. | • Hide Shorts app shortcut<br>• Hide Shorts widget |
 | [Hide ads](#hide-ads) | Adds options to hide general ads, Premium promotions and video ads. |  |
 | [Hide autoplay preview](#hide-autoplay-preview) | Adds an option to hide the autoplay preview at the end of videos. |  |
@@ -205,10 +205,12 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 | [Hide video action buttons](#hide-video-action-buttons) | Adds options to hide video action buttons in fullscreen and portrait modes. |  |
 | [Hold gesture](#hold-gesture) | Adds options to change the playback speed, to keep it and to run actions by dragging after tapping and holding the video player. |  |
 | [Keyboard shortcuts](#keyboard-shortcuts) | Adds options to control the player from a hardware keyboard, using the same keys the website does. |  |
+| [Liquid glass](#liquid-glass) | Adds an option to draw the glass navigation bar, glass miniplayer, glass menus, glass thumbnail badges and the player and miniplayer buttons as liquid glass. Before Android 13 a simpler glass is drawn. |  |
 | [Loop count](#loop-count) | Adds a player settings menu item to choose how many times the app loops a video, before it plays the next video. In a playlist, the loop count is remembered for each video. |  |
 | [Loop video](#loop-video) | Adds an option to loop videos and display loop video button in the video player. |  |
 | [Mark as watched](#mark-as-watched) | Adds an item to the menus of videos in the feeds that adds the video to your watch history without playing it. |  |
 | [Media notification controls](#media-notification-controls) | Adds options to disable the seekbar and previous/next buttons in the media notification and headphone controls. |  |
+| [MicroG support](#microg-support) | Allows the app to work without root by using a different package name when patched using a GmsCore instead of Google Play Services. |  |
 | [Miniplayer](#miniplayer) | Adds options to change the in-app minimized player. Patching 21.28.208 and lower has more miniplayer types to choose from. |  |
 | [Mute button](#mute-button) | Adds an option to show a player button that mutes the video audio. |  |
 | [Navigation bar](#navigation-bar) | Adds options to hide and change the bottom navigation bar (such as the Shorts button) and the upper navigation toolbar. | • Hide Search app shortcut<br>• Hide Subscriptions app shortcut |
@@ -233,13 +235,13 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 | [Playlist cleanup](#playlist-cleanup) | Adds an item to the menus of playlists and to the settings that removes many videos of a playlist at once. |  |
 | [Playlist improvements](#playlist-improvements) | Adds options to widen playlist drag handles, reorder videos by long press, hide removal confirmations, keep the position of the playlist panel, and restore the old button that opens the playlist below the player. |  |
 | [Playlist search](#playlist-search) | Adds a button to playlist pages to search the videos of that playlist, and a search field to the Save to playlist menu to find a playlist by its name. |  |
-| [PoToken provider](#potoken-provider) | Adds option to get PoToken using an external PoToken minter app. |  |
 | [Reload video](#reload-video) | Adds an option to display reload video button in the video player. |  |
 | [Remember live stream playback position](#remember-live-stream-playback-position) | Adds an option to remember the playback position of an ongoing live stream and resume from there when reopening that live stream. |  |
 | [Remove background playback restrictions](#remove-background-playback-restrictions) | Removes restrictions on background playback, including playing kids videos in the background. |  |
 | [Remove viewer discretion dialog](#remove-viewer-discretion-dialog) | Adds an option to remove the dialog that appears when opening a video that has been age-restricted by accepting it automatically. This does not bypass the age restriction. |  |
 | [Replay slower button](#replay-slower-button) | Adds options to rewind and play part of the video at a slower speed, with a player button or by swiping left on the video. |  |
 | [Restore home feed](#restore-home-feed) | Adds an option to show an undo button after the Home feed is refreshed, which brings back the feed the refresh replaced. |  |
+| [Restore old YouTube font](#restore-old-youtube-font) | Adds an option to use the previous YouTube font instead of the new YouTube Marquee font. This patch works with YouTube 21.32 and newer. |  |
 | [Restore original titles](#restore-original-titles) | Adds an option to show the original video titles, video descriptions and channel descriptions instead of the auto-translated ones. |  |
 | [Return YouTube Dislike](#return-youtube-dislike) | Adds an option to show the dislike count of videos with Return YouTube Dislike, and the like count and like ratio on the thumbnails of feed videos. |  |
 | [Return YouTube Username](#return-youtube-username) | Adds an option to show channel names instead of handles in comments, below the video title and in Shorts. |  |
@@ -253,6 +255,7 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 | [Shorts action buttons](#shorts-action-buttons) | Adds Clear Screen and Download buttons and the view count to the Shorts player. The Clear Screen button works with YouTube 21.20 and newer. |  |
 | [Shorts autoplay](#shorts-autoplay) | Adds options to automatically play the next Short, and a Shorts player menu item to turn it on or off. |  |
 | [Shorts icon style](#shorts-icon-style) | Adds options to change the style of the Shorts action button icons and to fill the liked heart with a picked photo. | • Custom icons |
+| [Shorts seekbar position](#shorts-seekbar-position) | Adds options to move the seekbar of the Shorts player up and change its side margins. |  |
 | [Skip silence](#skip-silence) | Adds an option to automatically skip silent pauses in audio playback. |  |
 | [Sleep timer button](#sleep-timer-button) | Adds an option to display a button in the video player that opens the sleep timer. |  |
 | [Snackbar](#snackbar) | Adds options to hide the snackbar or change its colors and shape. |  |
@@ -262,6 +265,7 @@ GPL-3.0 — см. [LICENSE](LICENSE).
 | [Spoof video streams](#spoof-video-streams) | Adds options to spoof the client video streams to fix playback. |  |
 | [Swipe controls](#swipe-controls) | Adds options to enable and configure volume and brightness swipe controls. |  |
 | [Theme](#theme) | Adds options for theming, and settings to change the app foreground and background colors. | • Dark theme color<br>• Light theme color |
+| [Translate comments](#translate-comments) | Adds an inline Translate button under comments to translate them in place. |  |
 | [Translate live chat](#translate-live-chat) | Adds an option to translate live chat and live chat replay messages. |  |
 | [Translate posts](#translate-posts) | Adds a menu item to translate the text of posts. |  |
 | [Ungroup notifications](#ungroup-notifications) | Adds an option to show every video of the notifications that YouTube groups by channel as its own notification. |  |
