@@ -12,14 +12,25 @@ import static app.morphe.extension.shared.StringRef.str;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Layout;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextDirectionHeuristics;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.text.style.CharacterStyle;
+import android.text.style.ClickableSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.MetricAffectingSpan;
+import android.text.style.ReplacementSpan;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
@@ -32,6 +43,8 @@ import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -51,9 +64,12 @@ import app.morphe.extension.youtube.settings.Settings;
 
 /**
  * Adds a native-style inline "Translate" button on Litho YouTube comments that translates
- * the comment text in place and toggles back to the original.
- * Buttons are hosted in a transparent overlay attached to the parent of the comments
- * RecyclerView (never inside LithoView/ComponentHost, which forbids manual addView).
+ * the comment text in place (preserving original Litho text spans) and toggles back to
+ * the original.
+ * Buttons are hosted in a FrameLayout overlay sized to the comments RecyclerView inside
+ * its nearest safe non-Litho parent (never inside LithoView/ComponentHost, which forbids
+ * manual addView). Positions are synced every frame in OnPreDrawListener using GPU
+ * RenderNode translations (setTranslationX/Y) for zero-jitter scrolling.
  * Also supports long-press fallback via {@link CopyTextPatch}.
  */
 @SuppressWarnings("unused")
@@ -64,11 +80,10 @@ public final class TranslateCommentsPatch {
     private static final String BUTTON_TAG = "morphe_inline_translate_comment_btn";
     private static final int MAX_TRACKED_COMMENTS = 300;
     private static final int MIN_COMMENT_TEXT_LENGTH = 4;
-    private static final long SCAN_THROTTLE_MS = 32L;
+    private static final long DISCOVERY_THROTTLE_MS = 120L;
 
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final AtomicInteger nextRequestId = new AtomicInteger(1);
-    private static final AtomicInteger debugLogCount = new AtomicInteger(0);
 
     @GuardedBy("itself")
     private static final Map<String, String> foreignCommentTexts =
@@ -78,27 +93,28 @@ public final class TranslateCommentsPatch {
     private static final Map<String, String> translatedCache =
             Utils.createSizeRestrictedMap(MAX_TRACKED_COMMENTS, true);
 
-    /** Per-comment cached translation state keyed by original text. */
+    /** Per-comment cached translation state keyed by normalized original text. */
     private static final Map<String, CommentTranslationState> commentStates =
-            new java.util.LinkedHashMap<>(128, 0.75f, true) {
+            new LinkedHashMap<>(128, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Entry<String, CommentTranslationState> eldest) {
                     return size() > MAX_TRACKED_COMMENTS;
                 }
             };
 
-    private static final Map<ViewGroup, Boolean> attachedOverlays = new WeakHashMap<>();
-    private static WeakReference<View> watchedDecorRef = new WeakReference<>(null);
-    private static volatile boolean scanScheduled;
-
-    private static final int[] tmpAnchorLoc = new int[2];
-    private static final int[] tmpOverlayLoc = new int[2];
+    /** Active per-RecyclerView overlay controllers keyed by the RecyclerView instance. */
+    private static final Map<ViewGroup, OverlayController> controllers = new WeakHashMap<>();
+    private static volatile boolean discoveryScheduled;
 
     private static final class CommentTranslationState {
         int requestId;
         String originalText = "";
         @Nullable
+        CharSequence originalSpanned;
+        @Nullable
         String translatedText;
+        @Nullable
+        CharSequence translatedSpanned;
         boolean loading;
         boolean showingTranslation;
         @Nullable
@@ -107,17 +123,329 @@ public final class TranslateCommentsPatch {
         Layout translatedLayout;
     }
 
+    private static final class ButtonBinding {
+        final WeakReference<ViewGroup> anchorRef;
+        final TextView button;
+        final WeakReference<TextDrawableInterface> drawableRef;
+        final String originalText;
+        String currentLabel = "";
+        int measuredW;
+        int measuredH;
+
+        ButtonBinding(ViewGroup anchor, TextView button, TextDrawableInterface drawable, String originalText) {
+            this.anchorRef = new WeakReference<>(anchor);
+            this.button = button;
+            this.drawableRef = new WeakReference<>(drawable);
+            this.originalText = originalText;
+        }
+    }
+
     private static final class VisibleComment {
         final ViewGroup anchor;
-        final ViewGroup overlayHost;
         final String text;
         final TextDrawableInterface drawable;
 
-        VisibleComment(ViewGroup anchor, ViewGroup overlayHost, String text, TextDrawableInterface drawable) {
+        VisibleComment(ViewGroup anchor, String text, TextDrawableInterface drawable) {
             this.anchor = anchor;
-            this.overlayHost = overlayHost;
             this.text = text;
             this.drawable = drawable;
+        }
+    }
+
+    /**
+     * Synchronizes a RecyclerView-sized overlay FrameLayout and its pooled buttons
+     * synchronously inside ViewTreeObserver.OnPreDrawListener on every frame.
+     */
+    private static final class OverlayController implements ViewTreeObserver.OnPreDrawListener {
+        final WeakReference<ViewGroup> recyclerRef;
+        final WeakReference<ViewGroup> overlayHostRef;
+        final FrameLayout overlay;
+        final List<ButtonBinding> activeBindings = new ArrayList<>();
+        final List<View> scanStack = new ArrayList<>(64);
+        final List<VisibleComment> visibleScratch = new ArrayList<>(16);
+        final Rect tmpRect = new Rect();
+        final Rect lastRecyclerRect = new Rect();
+
+        boolean needsRescan = true;
+        boolean listenerAttached;
+        int lastChildCount = -1;
+        WeakReference<View> lastFirstChildRef = new WeakReference<>(null);
+        WeakReference<View> lastLastChildRef = new WeakReference<>(null);
+
+        OverlayController(ViewGroup recycler, ViewGroup overlayHost, FrameLayout overlay) {
+            this.recyclerRef = new WeakReference<>(recycler);
+            this.overlayHostRef = new WeakReference<>(overlayHost);
+            this.overlay = overlay;
+            attachPreDrawListener(overlayHost);
+        }
+
+        void attachPreDrawListener(ViewGroup host) {
+            if (listenerAttached) return;
+            ViewTreeObserver vto = host.getViewTreeObserver();
+            if (vto.isAlive()) {
+                vto.addOnPreDrawListener(this);
+                listenerAttached = true;
+            }
+        }
+
+        void detach() {
+            activeBindings.clear();
+            overlay.setVisibility(View.GONE);
+            ViewGroup host = overlayHostRef.get();
+            if (host != null && listenerAttached) {
+                ViewTreeObserver vto = host.getViewTreeObserver();
+                if (vto.isAlive()) {
+                    vto.removeOnPreDrawListener(this);
+                }
+                listenerAttached = false;
+            }
+        }
+
+        void requestRescan() {
+            needsRescan = true;
+            ViewGroup recycler = recyclerRef.get();
+            if (recycler != null && recycler.isAttachedToWindow()) {
+                recycler.invalidate();
+            }
+            overlay.invalidate();
+        }
+
+        @Override
+        public boolean onPreDraw() {
+            try {
+                ViewGroup recycler = recyclerRef.get();
+                ViewGroup overlayHost = overlayHostRef.get();
+                if (recycler == null || overlayHost == null
+                        || !recycler.isAttachedToWindow() || !overlayHost.isAttachedToWindow()) {
+                    detach();
+                    if (recycler != null) {
+                        controllers.remove(recycler);
+                    }
+                    return true;
+                }
+
+                if (!recycler.isShown() || recycler.getWidth() <= 0 || recycler.getHeight() <= 0) {
+                    if (overlay.getVisibility() != View.GONE) {
+                        overlay.setVisibility(View.GONE);
+                    }
+                    return true;
+                }
+
+                // Keep the overlay FrameLayout aligned and clipped to the RecyclerView bounds.
+                syncOverlayBounds(overlayHost, recycler);
+
+                int overlayW = recycler.getWidth();
+                int overlayH = recycler.getHeight();
+
+                // Detect scroll movement or recycled/added children inside the RecyclerView only.
+                if (didRecyclerChildrenChange(recycler)) {
+                    needsRescan = true;
+                }
+
+                if (needsRescan) {
+                    needsRescan = false;
+                    rescanRecycler(recycler, overlayW, overlayH);
+                }
+
+                // Update every bound button position synchronously before this frame draws.
+                updateButtonPositions(recycler, overlayW, overlayH);
+            } catch (Exception ex) {
+                Logger.printDebug(() -> "TranslateComments onPreDraw failure", ex);
+            }
+            return true;
+        }
+
+        private void syncOverlayBounds(ViewGroup overlayHost, ViewGroup recycler) {
+            tmpRect.set(0, 0, recycler.getWidth(), recycler.getHeight());
+            try {
+                overlayHost.offsetDescendantRectToMyCoords(recycler, tmpRect);
+            } catch (IllegalArgumentException ex) {
+                return;
+            }
+            int left = tmpRect.left - overlayHost.getPaddingLeft();
+            int top = tmpRect.top - overlayHost.getPaddingTop();
+            int width = Math.max(0, tmpRect.width());
+            int height = Math.max(0, tmpRect.height());
+
+            if (left != lastRecyclerRect.left || top != lastRecyclerRect.top
+                    || width != lastRecyclerRect.right || height != lastRecyclerRect.bottom) {
+                lastRecyclerRect.set(left, top, width, height);
+                ViewGroup.LayoutParams rawLp = overlay.getLayoutParams();
+                if (rawLp instanceof FrameLayout.LayoutParams lp) {
+                    if (lp.leftMargin != left || lp.topMargin != top
+                            || lp.width != width || lp.height != height) {
+                        lp.leftMargin = left;
+                        lp.topMargin = top;
+                        lp.width = width;
+                        lp.height = height;
+                        overlay.setLayoutParams(lp);
+                    }
+                }
+            }
+            if (overlay.getVisibility() != View.VISIBLE) {
+                overlay.setVisibility(View.VISIBLE);
+            }
+        }
+
+        private boolean didRecyclerChildrenChange(ViewGroup recycler) {
+            int count = recycler.getChildCount();
+            View first = count > 0 ? recycler.getChildAt(0) : null;
+            View last = count > 0 ? recycler.getChildAt(count - 1) : null;
+            if (count != lastChildCount
+                    || first != lastFirstChildRef.get()
+                    || last != lastLastChildRef.get()) {
+                lastChildCount = count;
+                lastFirstChildRef = new WeakReference<>(first);
+                lastLastChildRef = new WeakReference<>(last);
+                return true;
+            }
+            return false;
+        }
+
+        private void rescanRecycler(ViewGroup recycler, int overlayW, int overlayH) {
+            visibleScratch.clear();
+            scanStack.clear();
+            synchronized (foreignCommentTexts) {
+                if (foreignCommentTexts.isEmpty()) {
+                    hideUnusedButtons(0);
+                    activeBindings.clear();
+                    return;
+                }
+            }
+
+            for (int i = 0, count = recycler.getChildCount(); i < count; i++) {
+                scanStack.add(recycler.getChildAt(i));
+            }
+            while (!scanStack.isEmpty()) {
+                View v = scanStack.remove(scanStack.size() - 1);
+                if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) {
+                    continue;
+                }
+                if (v instanceof ViewGroup group && LithoHostsPatch.isLithoHost(group)
+                        && group instanceof ComponentHostInterface host) {
+                    VisibleComment vc = matchCommentHost(group, host);
+                    if (vc != null) {
+                        visibleScratch.add(vc);
+                    }
+                }
+                if (v instanceof ViewGroup group) {
+                    for (int i = 0, count = group.getChildCount(); i < count; i++) {
+                        scanStack.add(group.getChildAt(i));
+                    }
+                }
+            }
+
+            boolean dark = Utils.isDarkModeEnabled();
+            int textColor = dark ? Color.parseColor("#AAAAAA") : Color.parseColor("#606060");
+
+            activeBindings.clear();
+            int used = 0;
+            for (VisibleComment vc : visibleScratch) {
+                CommentTranslationState state = getOrCreateState(vc.text, vc.drawable);
+                ensureTranslationApplied(vc.drawable, state);
+
+                TextView button = getOrCreatePooledButton(overlay, used++);
+                String label = state.loading
+                        ? str("morphe_translate_comments_loading")
+                        : (state.showingTranslation
+                                ? str("morphe_translate_comments_show_original")
+                                : str("morphe_translate_comments_button"));
+
+                ButtonBinding binding = new ButtonBinding(vc.anchor, button, vc.drawable, vc.text);
+                if (!label.contentEquals(button.getText())) {
+                    button.setText(label);
+                }
+                binding.currentLabel = label;
+                button.setTextColor(textColor);
+                final TextDrawableInterface targetDrawable = vc.drawable;
+                final String targetOriginal = vc.text;
+                button.setOnClickListener(v -> onButtonClicked(this, button, targetDrawable, targetOriginal));
+
+                if (button.getVisibility() != View.VISIBLE) {
+                    button.setVisibility(View.VISIBLE);
+                }
+
+                // Measure once on bind/text-change so right-alignment is exact on the very first frame.
+                button.measure(
+                        View.MeasureSpec.makeMeasureSpec(overlayW, View.MeasureSpec.AT_MOST),
+                        View.MeasureSpec.makeMeasureSpec(overlayH, View.MeasureSpec.AT_MOST));
+                binding.measuredW = button.getMeasuredWidth();
+                binding.measuredH = button.getMeasuredHeight();
+                activeBindings.add(binding);
+            }
+
+            hideUnusedButtons(used);
+
+            // Ensure overlay sits above the RecyclerView only when needed.
+            ViewGroup overlayHost = overlayHostRef.get();
+            if (used > 0 && overlayHost != null
+                    && overlayHost.getChildAt(overlayHost.getChildCount() - 1) != overlay) {
+                overlay.bringToFront();
+            }
+        }
+
+        private void hideUnusedButtons(int usedCount) {
+            for (int i = usedCount, count = overlay.getChildCount(); i < count; i++) {
+                View child = overlay.getChildAt(i);
+                if (child.getVisibility() != View.GONE) {
+                    child.setVisibility(View.GONE);
+                }
+            }
+        }
+
+        private void updateButtonPositions(ViewGroup recycler, int overlayW, int overlayH) {
+            if (activeBindings.isEmpty()) {
+                return;
+            }
+            float density = recycler.getResources().getDisplayMetrics().density;
+            int marginRight = Math.round(14 * density);
+            int marginBottom = Math.round(10 * density);
+
+            Iterator<ButtonBinding> it = activeBindings.iterator();
+            while (it.hasNext()) {
+                ButtonBinding binding = it.next();
+                ViewGroup anchor = binding.anchorRef.get();
+                if (anchor == null || !anchor.isAttachedToWindow() || !anchor.isShown()
+                        || anchor.getWidth() <= 0 || anchor.getHeight() <= 0) {
+                    binding.button.setVisibility(View.GONE);
+                    it.remove();
+                    needsRescan = true;
+                    continue;
+                }
+
+                tmpRect.set(0, 0, anchor.getWidth(), anchor.getHeight());
+                try {
+                    recycler.offsetDescendantRectToMyCoords(anchor, tmpRect);
+                } catch (IllegalArgumentException ex) {
+                    binding.button.setVisibility(View.GONE);
+                    it.remove();
+                    needsRescan = true;
+                    continue;
+                }
+
+                int bw = binding.measuredW > 0 ? binding.measuredW : binding.button.getWidth();
+                int bh = binding.measuredH > 0 ? binding.measuredH : binding.button.getHeight();
+                float left = Math.max(0, Math.min(overlayW - bw, tmpRect.right - bw - marginRight));
+                float top = tmpRect.bottom - bh - marginBottom;
+
+                if (top + bh <= 0 || top >= overlayH) {
+                    if (binding.button.getVisibility() != View.INVISIBLE) {
+                        binding.button.setVisibility(View.INVISIBLE);
+                    }
+                    continue;
+                }
+
+                if (binding.button.getVisibility() != View.VISIBLE) {
+                    binding.button.setVisibility(View.VISIBLE);
+                }
+                // GPU RenderNode translation: zero requestLayout(), exact same vsync frame as comment.
+                binding.button.setTranslationX(left);
+                binding.button.setTranslationY(top);
+                float alpha = anchor.getAlpha();
+                if (binding.button.getAlpha() != alpha) {
+                    binding.button.setAlpha(alpha);
+                }
+            }
         }
     }
 
@@ -163,7 +491,7 @@ public final class TranslateCommentsPatch {
             synchronized (foreignCommentTexts) {
                 foreignCommentTexts.put(trimmed, trimmed);
             }
-            scheduleScan();
+            scheduleDiscovery();
         } catch (Exception ex) {
             Logger.printDebug(() -> "TranslateComments onLithoTextLoaded failure", ex);
         }
@@ -191,41 +519,30 @@ public final class TranslateCommentsPatch {
         return containers >= 4;
     }
 
-    private static void scheduleScan() {
-        if (scanScheduled) return;
-        scanScheduled = true;
+    private static void scheduleDiscovery() {
+        mainHandler.post(() -> {
+            for (OverlayController controller : controllers.values()) {
+                controller.requestRescan();
+            }
+        });
+        if (discoveryScheduled) return;
+        discoveryScheduled = true;
         mainHandler.postDelayed(() -> {
-            scanScheduled = false;
+            discoveryScheduled = false;
             try {
-                attachDecorListenerIfNeeded();
-                scanVisibleComments();
+                discoverCommentRecyclers();
             } catch (Exception ex) {
-                Logger.printDebug(() -> "TranslateComments scan failure", ex);
+                Logger.printDebug(() -> "TranslateComments discovery failure", ex);
             }
-        }, SCAN_THROTTLE_MS);
+        }, DISCOVERY_THROTTLE_MS);
     }
 
-    private static void attachDecorListenerIfNeeded() {
-        Activity activity = Utils.getActivity();
-        if (activity == null || activity.getWindow() == null) return;
-        View decor = activity.getWindow().getDecorView();
-        if (decor == null || watchedDecorRef.get() == decor) return;
-        watchedDecorRef = new WeakReference<>(decor);
-        decor.getViewTreeObserver().addOnScrollChangedListener(() -> {
-            synchronized (foreignCommentTexts) {
-                if (foreignCommentTexts.isEmpty()) return;
-            }
-            scheduleScan();
-        });
-        decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-            synchronized (foreignCommentTexts) {
-                if (foreignCommentTexts.isEmpty()) return;
-            }
-            scheduleScan();
-        });
-    }
-
-    private static void scanVisibleComments() {
+    /**
+     * Finds visible comments RecyclerViews containing tracked Litho comment texts and attaches
+     * a per-RecyclerView OverlayController. Once attached, all scrolling and repositioning runs
+     * synchronously inside OnPreDrawListener without calling this method again.
+     */
+    private static void discoverCommentRecyclers() {
         synchronized (foreignCommentTexts) {
             if (foreignCommentTexts.isEmpty()) return;
         }
@@ -234,9 +551,7 @@ public final class TranslateCommentsPatch {
         View decor = activity.getWindow().getDecorView();
         if (!(decor instanceof ViewGroup root)) return;
 
-        // Collect all currently visible foreign comments grouped by overlay host.
-        Map<ViewGroup, List<VisibleComment>> byHost = new WeakHashMap<>();
-        List<View> stack = new ArrayList<>();
+        List<View> stack = new ArrayList<>(128);
         stack.add(root);
         while (!stack.isEmpty()) {
             View v = stack.remove(stack.size() - 1);
@@ -244,11 +559,41 @@ public final class TranslateCommentsPatch {
                     || OVERLAY_TAG.equals(v.getTag()) || BUTTON_TAG.equals(v.getTag())) {
                 continue;
             }
+            if (v instanceof ViewGroup group && group.getClass().getName().contains("RecyclerView")) {
+                if (!controllers.containsKey(group) && recyclerHasForeignComment(group)) {
+                    ViewGroup overlayHost = findSafeOverlayHost(group);
+                    if (overlayHost != null) {
+                        FrameLayout overlay = getOrCreateOverlay(overlayHost);
+                        OverlayController controller = new OverlayController(group, overlayHost, overlay);
+                        controllers.put(group, controller);
+                        controller.requestRescan();
+                        Logger.printDebug(() -> "TranslateComments attached overlay on "
+                                + overlayHost.getClass().getSimpleName()
+                                + " for " + group.getClass().getSimpleName());
+                    }
+                }
+                continue;
+            }
+            if (v instanceof ViewGroup group) {
+                for (int i = 0, count = group.getChildCount(); i < count; i++) {
+                    stack.add(group.getChildAt(i));
+                }
+            }
+        }
+    }
+
+    private static boolean recyclerHasForeignComment(ViewGroup recycler) {
+        List<View> stack = new ArrayList<>(64);
+        for (int i = 0, count = recycler.getChildCount(); i < count; i++) {
+            stack.add(recycler.getChildAt(i));
+        }
+        while (!stack.isEmpty()) {
+            View v = stack.remove(stack.size() - 1);
+            if (!v.isShown()) continue;
             if (v instanceof ViewGroup group && LithoHostsPatch.isLithoHost(group)
                     && group instanceof ComponentHostInterface host) {
-                VisibleComment vc = matchCommentHost(group, host);
-                if (vc != null) {
-                    byHost.computeIfAbsent(vc.overlayHost, k -> new ArrayList<>()).add(vc);
+                if (matchCommentHost(group, host) != null) {
+                    return true;
                 }
             }
             if (v instanceof ViewGroup group) {
@@ -257,90 +602,7 @@ public final class TranslateCommentsPatch {
                 }
             }
         }
-
-        // Hide all buttons on previously attached overlays that have no visible foreign comments.
-        for (ViewGroup host : new ArrayList<>(attachedOverlays.keySet())) {
-            FrameLayout overlay = findOverlay(host);
-            if (overlay == null) continue;
-            List<VisibleComment> comments = byHost.get(host);
-            if (comments == null || comments.isEmpty()) {
-                for (int i = 0, count = overlay.getChildCount(); i < count; i++) {
-                    overlay.getChildAt(i).setVisibility(View.GONE);
-                }
-            }
-        }
-
-        // Sync pooled buttons per overlay host.
-        for (Map.Entry<ViewGroup, List<VisibleComment>> entry : byHost.entrySet()) {
-            ViewGroup host = entry.getKey();
-            List<VisibleComment> comments = entry.getValue();
-            FrameLayout overlay = getOrCreateOverlay(host);
-            overlay.getLocationInWindow(tmpOverlayLoc);
-            int overlayW = overlay.getWidth();
-            int overlayH = overlay.getHeight();
-            if (overlayW <= 0 || overlayH <= 0) {
-                continue;
-            }
-            float density = host.getResources().getDisplayMetrics().density;
-            int marginRight = Math.round(14 * density);
-            int marginBottom = Math.round(10 * density);
-            boolean dark = Utils.isDarkModeEnabled();
-            int textColor = dark ? Color.parseColor("#AAAAAA") : Color.parseColor("#606060");
-
-            int used = 0;
-            for (VisibleComment vc : comments) {
-                vc.anchor.getLocationInWindow(tmpAnchorLoc);
-                int anchorLeft = tmpAnchorLoc[0] - tmpOverlayLoc[0];
-                int anchorTop = tmpAnchorLoc[1] - tmpOverlayLoc[1];
-                int anchorRight = anchorLeft + vc.anchor.getWidth();
-                int anchorBottom = anchorTop + vc.anchor.getHeight();
-                if (anchorBottom <= 0 || anchorTop >= overlayH) {
-                    continue;
-                }
-
-                CommentTranslationState state = getOrCreateState(vc.text, vc.drawable);
-                if (state.showingTranslation && state.translatedLayout != null && state.translatedText != null) {
-                    if (vc.drawable.patch_getLayout() != state.translatedLayout) {
-                        vc.drawable.patch_setLayout(state.translatedLayout);
-                        vc.drawable.patch_setText(state.translatedText);
-                        if (vc.drawable instanceof Drawable d) d.invalidateSelf();
-                    }
-                }
-
-                TextView button = getOrCreatePooledButton(overlay, used++);
-                button.setText(state.loading
-                        ? str("morphe_translate_comments_loading")
-                        : (state.showingTranslation
-                                ? str("morphe_translate_comments_show_original")
-                                : str("morphe_translate_comments_button")));
-                button.setTextColor(textColor);
-                button.setOnClickListener(v -> onButtonClicked(button, vc.drawable, vc.text));
-                button.setVisibility(View.VISIBLE);
-
-                button.measure(
-                        View.MeasureSpec.makeMeasureSpec(overlayW, View.MeasureSpec.AT_MOST),
-                        View.MeasureSpec.makeMeasureSpec(overlayH, View.MeasureSpec.AT_MOST));
-                int bw = button.getMeasuredWidth();
-                int bh = button.getMeasuredHeight();
-                int left = Math.max(0, Math.min(overlayW - bw, anchorRight - bw - marginRight));
-                int top = anchorBottom - bh - marginBottom;
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) button.getLayoutParams();
-                if (lp.leftMargin != left || lp.topMargin != top) {
-                    lp.leftMargin = left;
-                    lp.topMargin = top;
-                    button.setLayoutParams(lp);
-                }
-            }
-            for (int i = used, count = overlay.getChildCount(); i < count; i++) {
-                overlay.getChildAt(i).setVisibility(View.GONE);
-            }
-            overlay.bringToFront();
-
-            if (debugLogCount.incrementAndGet() <= 5) {
-                final int shown = used;
-                Logger.printDebug(() -> "TranslateComments overlay updated: " + shown + " buttons on " + host.getClass().getSimpleName());
-            }
-        }
+        return false;
     }
 
     @Nullable
@@ -370,7 +632,6 @@ public final class TranslateCommentsPatch {
                 tracked = foreignCommentTexts.containsKey(t);
             }
             if (!tracked) {
-                // Also recognize already-translated comments so the button stays as "Show original".
                 CommentTranslationState existing = findStateByTranslatedText(t);
                 if (existing != null) {
                     matchedText = existing.originalText;
@@ -394,12 +655,7 @@ public final class TranslateCommentsPatch {
         if (containsNativeTranslateLink(anchor)) {
             return null;
         }
-
-        ViewGroup overlayHost = findSafeOverlayHost(anchor);
-        if (overlayHost == null) {
-            return null;
-        }
-        return new VisibleComment(anchor, overlayHost, matchedText, matchedDrawable);
+        return new VisibleComment(anchor, matchedText, matchedDrawable);
     }
 
     @Nullable
@@ -413,18 +669,13 @@ public final class TranslateCommentsPatch {
     }
 
     /**
-     * Walks up from a LithoView/ComponentHost to find the nearest safe non-Litho ViewGroup
-     * above the comments RecyclerView (e.g. a FrameLayout wrapper).
+     * Walks up from the comments RecyclerView to find the nearest safe non-Litho FrameLayout.
      */
     @Nullable
-    private static ViewGroup findSafeOverlayHost(View view) {
-        ViewParent current = view.getParent();
-        boolean passedRecycler = false;
+    private static ViewGroup findSafeOverlayHost(View recycler) {
+        ViewParent current = recycler.getParent();
         while (current instanceof ViewGroup group) {
-            String className = group.getClass().getName();
-            if (className.contains("RecyclerView")) {
-                passedRecycler = true;
-            } else if (passedRecycler && isSafeContainer(group)) {
+            if (isSafeContainer(group)) {
                 return group;
             }
             current = group.getParent();
@@ -440,16 +691,10 @@ public final class TranslateCommentsPatch {
                 && !LithoHostsPatch.isLithoHost(group);
     }
 
-    @Nullable
-    private static FrameLayout findOverlay(ViewGroup host) {
-        View v = host.findViewWithTag(OVERLAY_TAG);
-        return v instanceof FrameLayout fl ? fl : null;
-    }
-
     private static FrameLayout getOrCreateOverlay(ViewGroup host) {
-        FrameLayout existing = findOverlay(host);
-        if (existing != null) {
-            return existing;
+        View existing = host.findViewWithTag(OVERLAY_TAG);
+        if (existing instanceof FrameLayout fl) {
+            return fl;
         }
         FrameLayout overlay = new FrameLayout(host.getContext());
         overlay.setTag(OVERLAY_TAG);
@@ -457,10 +702,9 @@ public final class TranslateCommentsPatch {
         overlay.setClipToPadding(true);
         overlay.setClickable(false);
         overlay.setFocusable(false);
-        host.addView(overlay, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        attachedOverlays.put(host, Boolean.TRUE);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(0, 0);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        host.addView(overlay, lp);
         return overlay;
     }
 
@@ -483,6 +727,9 @@ public final class TranslateCommentsPatch {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.leftMargin = 0;
+        lp.topMargin = 0;
         overlay.addView(tv, lp);
         return tv;
     }
@@ -493,12 +740,60 @@ public final class TranslateCommentsPatch {
             state = new CommentTranslationState();
             state.requestId = nextRequestId.incrementAndGet();
             state.originalText = originalText;
-            state.originalLayout = drawable.patch_getLayout();
+            Layout layout = drawable.patch_getLayout();
+            state.originalLayout = layout;
+            state.originalSpanned = captureSpannedSource(drawable, layout);
             commentStates.put(originalText, state);
-        } else if (state.originalLayout == null && !state.showingTranslation) {
-            state.originalLayout = drawable.patch_getLayout();
+        } else if (!state.showingTranslation) {
+            Layout layout = drawable.patch_getLayout();
+            if (state.originalLayout == null && layout != null) {
+                state.originalLayout = layout;
+            }
+            if (!(state.originalSpanned instanceof Spanned)) {
+                CharSequence captured = captureSpannedSource(drawable, layout);
+                if (captured instanceof Spanned || state.originalSpanned == null) {
+                    state.originalSpanned = captured;
+                }
+            }
         }
         return state;
+    }
+
+    @Nullable
+    private static CharSequence captureSpannedSource(TextDrawableInterface drawable, @Nullable Layout layout) {
+        CharSequence fromDrawable = drawable.patch_getText();
+        if (fromDrawable instanceof Spanned) {
+            return fromDrawable;
+        }
+        if (layout != null && layout.getText() instanceof Spanned) {
+            return layout.getText();
+        }
+        return fromDrawable != null ? fromDrawable : (layout != null ? layout.getText() : null);
+    }
+
+    private static void ensureTranslationApplied(TextDrawableInterface drawable, CommentTranslationState state) {
+        if (!state.showingTranslation || state.translatedText == null) {
+            return;
+        }
+        Layout currentLayout = drawable.patch_getLayout();
+        if (currentLayout == state.translatedLayout && state.translatedLayout != null) {
+            return;
+        }
+        if (state.translatedLayout != null && state.translatedSpanned != null
+                && (currentLayout == null || currentLayout.getWidth() == state.translatedLayout.getWidth())) {
+            drawable.patch_setLayout(state.translatedLayout);
+            drawable.patch_setText(state.translatedSpanned);
+            if (drawable instanceof Drawable d) d.invalidateSelf();
+            return;
+        }
+        Layout baseLayout = currentLayout != null ? currentLayout : state.originalLayout;
+        if (baseLayout == null) {
+            return;
+        }
+        CharSequence source = state.originalSpanned instanceof Spanned
+                ? state.originalSpanned
+                : captureSpannedSource(drawable, baseLayout);
+        buildAndApplyTranslatedLayout(drawable, state, baseLayout, source, state.translatedText);
     }
 
     private static boolean containsNativeTranslateLink(ViewGroup card) {
@@ -571,26 +866,27 @@ public final class TranslateCommentsPatch {
         return cyrillic > 0 && cyrillic >= latin;
     }
 
-    private static void onButtonClicked(TextView button, TextDrawableInterface drawable, String original) {
+    private static void onButtonClicked(OverlayController controller, TextView button,
+                                        TextDrawableInterface drawable, String original) {
         CommentTranslationState state = getOrCreateState(original, drawable);
 
         if (state.showingTranslation && state.originalLayout != null) {
             drawable.patch_setLayout(state.originalLayout);
-            drawable.patch_setText(state.originalText);
+            drawable.patch_setText(state.originalSpanned != null ? state.originalSpanned : state.originalText);
             if (drawable instanceof Drawable d) d.invalidateSelf();
             state.showingTranslation = false;
             button.setText(str("morphe_translate_comments_button"));
-            scheduleScan();
+            controller.requestRescan();
             return;
         }
 
-        if (state.translatedLayout != null && state.translatedText != null) {
+        if (state.translatedLayout != null && state.translatedSpanned != null && state.translatedText != null) {
             drawable.patch_setLayout(state.translatedLayout);
-            drawable.patch_setText(state.translatedText);
+            drawable.patch_setText(state.translatedSpanned);
             if (drawable instanceof Drawable d) d.invalidateSelf();
             state.showingTranslation = true;
             button.setText(str("morphe_translate_comments_show_original"));
-            scheduleScan();
+            controller.requestRescan();
             return;
         }
 
@@ -599,7 +895,7 @@ public final class TranslateCommentsPatch {
             cached = translatedCache.get(original);
         }
         if (cached != null) {
-            applyTranslation(button, drawable, state, cached);
+            applyTranslation(controller, button, drawable, state, cached);
             return;
         }
 
@@ -608,7 +904,7 @@ public final class TranslateCommentsPatch {
         final int requestId = state.requestId;
         final String targetLanguage = TextTranslator.resolveLanguage(Settings.TRANSLATE_LANGUAGE.get());
         button.setText(str("morphe_translate_comments_loading"));
-        scheduleScan();
+        controller.requestRescan();
 
         Utils.runOnBackgroundThread(() -> {
             String translated = fetchTranslation(original, targetLanguage);
@@ -625,41 +921,140 @@ public final class TranslateCommentsPatch {
                 if (translated == null || translated.trim().isEmpty()) {
                     button.setText(str("morphe_translate_comments_button"));
                     Utils.showSnackbarShort(str("morphe_translate_comments_error"));
-                    scheduleScan();
+                    controller.requestRescan();
                     return;
                 }
-                applyTranslation(button, drawable, state, translated.trim());
+                applyTranslation(controller, button, drawable, state, translated.trim());
             });
         });
     }
 
-    private static void applyTranslation(TextView button, TextDrawableInterface drawable,
-                                         CommentTranslationState state, String translated) {
+    private static void applyTranslation(OverlayController controller, TextView button,
+                                         TextDrawableInterface drawable, CommentTranslationState state,
+                                         String translated) {
         Layout baseLayout = state.originalLayout != null
                 ? state.originalLayout
                 : drawable.patch_getLayout();
         if (baseLayout == null) {
             button.setText(str("morphe_translate_comments_button"));
             showResultDialog(button.getContext(), translated, state.originalText, Settings.COPY_COMMENTS.get());
+            controller.requestRescan();
             return;
         }
         state.originalLayout = baseLayout;
-        state.translatedText = translated;
-        state.translatedLayout = StaticLayout.Builder.obtain(
-                        translated, 0, translated.length(),
-                        baseLayout.getPaint(), Math.max(1, baseLayout.getWidth()))
+        CharSequence source = state.originalSpanned instanceof Spanned
+                ? state.originalSpanned
+                : captureSpannedSource(drawable, baseLayout);
+        state.originalSpanned = source;
+
+        buildAndApplyTranslatedLayout(drawable, state, baseLayout, source, translated);
+        state.showingTranslation = true;
+        button.setText(str("morphe_translate_comments_show_original"));
+        controller.requestRescan();
+    }
+
+    private static void buildAndApplyTranslatedLayout(TextDrawableInterface drawable,
+                                                      CommentTranslationState state,
+                                                      Layout baseLayout,
+                                                      @Nullable CharSequence originalSource,
+                                                      String translated) {
+        SpannableString styledText = createTranslationText(originalSource, translated);
+        TextPaint paint = new TextPaint(baseLayout.getPaint());
+        ensureVisibleTextPaint(styledText, paint);
+
+        Layout translatedLayout = StaticLayout.Builder.obtain(
+                        styledText, 0, styledText.length(),
+                        paint, Math.max(1, baseLayout.getWidth()))
                 .setAlignment(baseLayout.getAlignment())
                 .setLineSpacing(baseLayout.getSpacingAdd(), baseLayout.getSpacingMultiplier())
                 .setIncludePad(baseLayout.getTopPadding() != 0 || baseLayout.getBottomPadding() != 0)
                 .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
+                .setMaxLines(Math.max(1, baseLayout.getLineCount()))
+                .setEllipsize(TextUtils.TruncateAt.END)
                 .build();
 
-        drawable.patch_setLayout(state.translatedLayout);
-        drawable.patch_setText(translated);
+        state.translatedText = translated;
+        state.translatedSpanned = styledText;
+        state.translatedLayout = translatedLayout;
+
+        drawable.patch_setLayout(translatedLayout);
+        drawable.patch_setText(styledText);
         if (drawable instanceof Drawable d) d.invalidateSelf();
-        state.showingTranslation = true;
-        button.setText(str("morphe_translate_comments_show_original"));
-        scheduleScan();
+
+        final boolean hasSpans = styledText.getSpans(0, styledText.length(), CharacterStyle.class).length > 0;
+        final int paintColor = paint.getColor();
+        final int width = baseLayout.getWidth();
+        final int lines = baseLayout.getLineCount();
+        Logger.printDebug(() -> "TranslateComments applied: len=" + translated.length()
+                + " origSpanned=" + (originalSource instanceof Spanned)
+                + " copiedSpans=" + hasSpans
+                + " paintColor=#" + Integer.toHexString(paintColor)
+                + " w=" + width + " lines=" + lines);
+    }
+
+    /**
+     * Copies color, size, and style spans from the original Litho text onto the translation,
+     * because YouTube attaches text color and font size as spans instead of on TextPaint.
+     * Links and inline images are omitted since their indices no longer match.
+     */
+    private static SpannableString createTranslationText(@Nullable CharSequence original, String translation) {
+        SpannableString text = new SpannableString(translation);
+        if (!(original instanceof Spanned spanned) || translation.isEmpty()) {
+            return text;
+        }
+        final int length = spanned.length();
+        final int end = translation.length();
+        boolean hasColor = false;
+        boolean hasSize = false;
+        for (CharacterStyle span : spanned.getSpans(0, length, CharacterStyle.class)) {
+            if (isLinkOrImage(span) || spanned.getSpanStart(span) > 0 || spanned.getSpanEnd(span) < length) {
+                continue;
+            }
+            text.setSpan(span, 0, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            hasColor |= span instanceof ForegroundColorSpan;
+            hasSize |= span instanceof MetricAffectingSpan;
+        }
+        if (!hasColor || !hasSize) {
+            for (int i = 0; i < length; i++) {
+                if (!Character.isLetter(spanned.charAt(i))) {
+                    continue;
+                }
+                for (CharacterStyle span : spanned.getSpans(i, i + 1, CharacterStyle.class)) {
+                    if (isLinkOrImage(span) || text.getSpanStart(span) >= 0) {
+                        continue;
+                    }
+                    if ((!hasColor && span instanceof ForegroundColorSpan)
+                            || (!hasSize && span instanceof MetricAffectingSpan)) {
+                        text.setSpan(span, 0, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+                        hasColor |= span instanceof ForegroundColorSpan;
+                        hasSize |= span instanceof MetricAffectingSpan;
+                    }
+                }
+                if (hasColor && hasSize) {
+                    break;
+                }
+            }
+        }
+        return text;
+    }
+
+    private static void ensureVisibleTextPaint(SpannableString text, TextPaint paint) {
+        boolean hasColorSpan = text.getSpans(0, text.length(), ForegroundColorSpan.class).length > 0;
+        if (!hasColorSpan) {
+            int color = paint.getColor();
+            int alpha = Color.alpha(color);
+            double luminance = (0.299 * Color.red(color)
+                    + 0.587 * Color.green(color)
+                    + 0.114 * Color.blue(color)) / 255.0;
+            boolean dark = Utils.isDarkModeEnabled();
+            if (alpha < 128 || (dark && luminance < 0.25) || (!dark && luminance > 0.75)) {
+                paint.setColor(dark ? Color.parseColor("#F1F1F1") : Color.parseColor("#0F0F0F"));
+            }
+        }
+    }
+
+    private static boolean isLinkOrImage(Object span) {
+        return span instanceof ClickableSpan || span instanceof ReplacementSpan;
     }
 
     @Nullable
